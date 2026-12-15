@@ -66,8 +66,10 @@
 #define VG_PATH_DATATYPE_S_16  1u
 
 #define F32_0_0                0x00000000u
+#define F32_0_5                0x3F000000u
 #define F32_1_0                0x3F800000u
 #define F32_NEG_1_0            0xBF800000u
+#define F32_NEG_0_5            0xBF000000u
 #define F32_1_5                0x3FC00000u
 #define F32_2_0                0x40000000u
 
@@ -128,6 +130,10 @@ static const uint32_t C_DARK_ICON[4]    = { 0x3DC8C8C9u, 0x3DC8C8C9u, 0x3DC8C8C9
 static volatile uint32_t s_render_busy   = 0u;
 static volatile uint32_t s_render_closed = 0u;
 static int32_t           s_cur_surf_h = 640;
+/* EVF 行加倍（1024x384 视口 / 1024x768 扫描区）：整个 overlay 画在 1024x768 的逻辑空间里，
+ * 结束时把 Y 压一半贴到上半个扫描区，屏上比例才和 LCD 一致。0 = 正常，1 = 压一半。 */
+static uint8_t           s_ui_anam = 0u;
+static int32_t           s_anam_top = 0;   /* 逻辑空间 y=0（顶边）落在设备的第几行 */
 static S5UiHandle        s_render_vis_ids[S5_UI_PAGE_MAX_VIS];
 static S5UiRailView      s_render_rail;
 
@@ -183,6 +189,18 @@ static uint32_t ui_u8_to_f32(uint8_t v) {
         exp--;
     }
     return ((uint32_t)exp << 23) | ((m & 0x7Fu) << 16);
+}
+
+/* 装 PATH_U2S 变换：正常屏 = 单位矩阵；EVF 行加倍 = 纵向 1/2 并贴到上半个扫描区。
+ * 调用前 VG_MATRIX_MODE 必须是 PATH_U2S。 */
+static void ui_anam_path_matrix(int32_t surf_h) {
+    s5_fw_vg_load_identity();
+    if (s_ui_anam) {
+        int32_t base = s_anam_top - surf_h / 2;   /* A: 768-384=384 ; B: 384-384=0 */
+        if (base != 0)
+            s5_fw_vg_translate(F32_0_0, ui_i32_to_f32(base));
+        s5_fw_vg_scale(F32_1_0, F32_0_5);
+    }
 }
 
 /* ========================= GPU ASSET LIFECYCLE & ERROR CAPTURE ========================= */
@@ -290,6 +308,7 @@ static void ui_set_solid(uint32_t paint, const uint32_t *rgba) {
 
 static void ui_draw_rect(int32_t surf_h, int32_t x, int32_t y_top, int32_t w, int32_t h, uint32_t modes) {
     if (w <= 0 || h <= 0) return;
+    if (s_ui_anam && h < 2) h = 2;   /* 纵向压一半后 1px 细线只剩 0.5px，会整条消失 */
     int16_t x0 = (int16_t)x, x1 = (int16_t)(x + w);
     int16_t y0 = (int16_t)(surf_h - y_top - h), y1 = (int16_t)(surf_h - y_top);
     static const uint8_t segs[5] = { SEG_MOVE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_CLOSE };
@@ -300,6 +319,7 @@ static void ui_draw_rect(int32_t surf_h, int32_t x, int32_t y_top, int32_t w, in
 static void ui_draw_rrect(int32_t surf_h, int32_t x, int32_t y_top, int32_t w, int32_t h,
                           int32_t r, uint32_t modes) {
     if (w <= 0 || h <= 0) return;
+    if (s_ui_anam && h < 2) h = 2;
     if (r <= 0) {
         ui_draw_rect(surf_h, x, y_top, w, h, modes);
         return;
@@ -1231,13 +1251,20 @@ static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
 
     s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
     s5_fw_vg_load_identity();
-    s5_fw_vg_translate(ui_i32_to_f32(x), ui_i32_to_f32(surf_h - y_top));
-    s5_fw_vg_scale(F32_1_0, F32_NEG_1_0);
+    if (s_ui_anam) {
+        /* EVF 行加倍：字高只占一半设备行，屏上逐行翻倍后恢复成 32px 的观感 */
+        s5_fw_vg_translate(ui_i32_to_f32(x), ui_i32_to_f32(s_anam_top));
+        s5_fw_vg_scale(F32_1_0, F32_NEG_0_5);
+        s5_fw_vg_translate(F32_0_0, ui_i32_to_f32(y_top));
+    } else {
+        s5_fw_vg_translate(ui_i32_to_f32(x), ui_i32_to_f32(surf_h - y_top));
+        s5_fw_vg_scale(F32_1_0, F32_NEG_1_0);
+    }
     (void)s5_fw_text_draw_path(desc, path, ui_color_rgba(color_id));
     s5_fw_text_release_path(path);
 
     /* Restore identity path matrix & our persistent fill/stroke paints (0x072A09F0 destroys its temp paint!) */
-    s5_fw_vg_load_identity();
+    ui_anam_path_matrix(surf_h);
     s5_fw_vg_set_paint(g_ui_state.paint_fill, VG_FILL_PATH);
     s5_fw_vg_set_paint(g_ui_state.paint_stroke, VG_STROKE_PATH);
 }
@@ -1983,8 +2010,22 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (qh_ok && qh >= 240 && qh <= 1200)  surf_h = qh;
     int32_t vp_w = surf_w, vp_h = surf_h;
     ui_resolve_visible_viewport(surf, surf_w, surf_h, &vp_w, &vp_h);
+
+    /* EVF（DC-S5）：postboot1 给的可见视口是 1024x384，而面板实际是 1024x768 —— 扫描时逐行翻倍。
+     * 直接把 384 当屏幕高度排版，所有插件 UI 都会被纵向拉成两倍，看着就是"被收窄"。
+     * 改成：按 1024x768 逻辑空间排版，画的时候把 Y 压一半、贴到扫描区的上半个，屏上比例就与 LCD 一致。
+     *   情况 A：EGL 面仍是 1024x768，内容压到设备 384..768 行（s_anam_top = 768）
+     *   情况 B：EGL 面本身就是 1024x384，内容压到 0..384 行（s_anam_top = 384）  */
+    s_ui_anam  = 0u;
+    s_anam_top = 0;
+    if (vp_h >= 300 && vp_h <= 420 && vp_w >= 960 && (int32_t)(vp_w / vp_h) >= 2) {
+        s_ui_anam  = 1u;
+        s_anam_top = (surf_h >= 700) ? surf_h : (vp_h * 2);   /* 768 / 384 */
+    }
+    int32_t surf_h_l = s_ui_anam ? (vp_h * 2) : surf_h;       /* 逻辑翻转高度 */
+    int32_t vp_h_l   = s_ui_anam ? (vp_h * 2) : vp_h;         /* 逻辑排版高度 */
     /* OpenVG bottom-up Y flip MUST use full EGL surf_h (768), while layout uses visible vp_w x vp_h (960x640)! */
-    s_cur_surf_h = surf_h;
+    s_cur_surf_h = surf_h_l;
 
     /* Capture any pre-existing OpenVG error before our overlay touches state */
     (void)ui_check_vg_err(S5_UI_VG_STAGE_PRE, cur_ctx, surf);
@@ -2020,7 +2061,7 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     g_ui_diag.qh_ok        = qh_ok;
     g_ui_diag.qh_val       = qh;
     g_ui_diag.used_w       = vp_w;
-    g_ui_diag.used_h       = vp_h;
+    g_ui_diag.used_h       = (uint32_t)surf_h_l;
     g_ui_diag.prev_masking = prev_masking;
     g_ui_diag.prev_scissor = prev_scissor;
     g_ui_diag.prev_ctrans  = prev_ctrans;
@@ -2067,17 +2108,20 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     }
 
     /* 3. Render Control Panel or active HUDs, then float Modal Dialog & Top Toast on top! */
+    /* EVF 行加倍时先装上"纵向压一半"的 PATH 变换：矩形/直角/箭头/字形全部跟着走。 */
+    s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
+    ui_anam_path_matrix(surf_h_l);
+
     if (g_ui_state.visible)
-        ui_render_panel(vp_w, vp_h, surf_w, surf_h, has_toast);
+        ui_render_panel(vp_w, vp_h_l, surf_w, surf_h_l, has_toast);
     else if (s5_ui_has_active_huds())
-        s5_ui_render_active_huds(vp_w, vp_h);
+        s5_ui_render_active_huds(vp_w, vp_h_l);
 
     if (has_dlg)
-        ui_render_dialog(vp_w, vp_h, surf_w, surf_h, &s_render_dlg_snap);
+        ui_render_dialog(vp_w, vp_h_l, surf_w, surf_h_l, &s_render_dlg_snap);
 
     if (has_toast)
-        ui_render_toast(vp_w, surf_h, s_render_toast_snap, g_ui_state.visible ? 1 : 0);
-
+        ui_render_toast(vp_w, surf_h_l, s_render_toast_snap, g_ui_state.visible ? 1 : 0);
     if (ui_check_vg_err(S5_UI_VG_STAGE_DRAW, cur_ctx, surf) == 0x1000u /* VG_BAD_HANDLE_ERROR */) {
         ui_reset_gpu_handles();
     }
