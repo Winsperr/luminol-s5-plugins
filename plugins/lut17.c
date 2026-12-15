@@ -229,6 +229,12 @@ enum {
     PICKER_KEY_OFF      = 4, /* Disabled */
 };
 
+/* HUD 屏幕提示位置（item_id 14）：默认左上，避开左下角音频电平表 */
+#define BADGE_POS_TL 0
+#define BADGE_POS_TR 1
+#define BADGE_POS_BL 2
+#define BADGE_POS_BR 3
+
 /* User-configurable settings (auto-persisted via DevKit UI KV) */
 static int32_t          s_enabled     = 1;
 static uint8_t          s_catalog_deferred = 0u;
@@ -241,6 +247,7 @@ static int32_t          s_stamp_fmt   = 0;   /* 0=OFF, 1..6 = Retro Quartz Red D
 static int32_t          s_stamp_size  = 1;   /* 0=Small, 1=Medium(default), 2=Large */
 static int32_t          s_smp_en      = 1;   /* 3-Core SMP multi-threading (toggleable for A/B) */
 static int32_t          s_picker_key  = PICKER_KEY_AF_MODE; /* Live View LUT picker hotkey */
+static int32_t          s_badge_pos   = BADGE_POS_TL; /* 屏幕提示位置: BADGE_POS_* */
 
 static S5UiHandle       s_hud_h       = S5_UI_INVALID_HANDLE;
 static S5KeyHandle      s_key_h       = S5_KEY_INVALID_HANDLE;
@@ -276,6 +283,13 @@ static S5LvLutState     s_lv;
 static S5SmpPool        s_smp         __attribute__((aligned(64)));
 static volatile uint32_t s_unloading       = 0u;
 static volatile uint32_t s_reconfig_active = 0u;
+
+/* HUD picker writes KV to RAM only; the Luminol menu flushes on close (s5_ui_close -> cfg_save),
+ * but the picker never opens the menu, so dirty KV needs an explicit flush to SD or a power
+ * cycle loses the pick. Debounced while scrolling, immediate once the picker collapses. */
+#define KV_FLUSH_DEBOUNCE_TICKS 12u   /* 12 x 50 ms heartbeat = 600 ms idle */
+static volatile uint32_t s_kv_flush_pending = 0u;
+static uint32_t          s_kv_flush_wait    = 0u;
 
 static inline int lut17_reconfig_try_enter(void) {
     if (s_unloading)
@@ -4527,6 +4541,13 @@ static const char *const PICKER_KEY_LABELS[5] = {
     "关闭",
 };
 
+static const char *const BADGE_POS_LABELS[4] = {
+    "左上",
+    "右上",
+    "左下",
+    "右下",
+};
+
 static int32_t get_i32(void *ctx) { return *(int32_t *)ctx; }
 
 static void lut17_invalidate_hud(void) {
@@ -4655,9 +4676,79 @@ static int lut17_labidx_changed_locked(void) {
     return (got != s_labidx_len || crc != s_labidx_crc) ? 1 : 0;
 }
 
+/* ---- 开机自检 / 门控诊断（环形日志只有 4KB：只在状态变化时打，且有上限） ---- */
+static uint32_t s_diag_mask       = 0xFFFFFFFFu;
+static uint32_t s_diag_cnt        = 0u;
+static uint32_t s_boot_retry_left = 0u;
+static uint32_t s_boot_retry_ms   = 0u;
+
+#define LUT17_BOOT_RETRY_MAX 12u
+#define LUT17_BOOT_RETRY_GAP 400u
+
+static void lut17_diag_kv(char *b, uint32_t *p, uint32_t cap, const char *k, uint32_t v) {
+    str_append(b, p, cap, k);
+    str_append_u32(b, p, cap, v);
+}
+
+static void lut17_boot_log(const char *tag) {
+    if (!s_api || !s_api->log_str) return;
+    char b[120];
+    uint32_t p = 0u;
+    str_append(b, &p, sizeof(b), "[lut17] ");
+    str_append(b, &p, sizeof(b), tag);
+    lut17_diag_kv(b, &p, sizeof(b), " en=", (uint32_t)(s_enabled ? 1 : 0));
+    lut17_diag_kv(b, &p, sizeof(b), " def=", (uint32_t)s_catalog_deferred);
+    lut17_diag_kv(b, &p, sizeof(b), " cat=", (uint32_t)s_catalog_cnt);
+    lut17_diag_kv(b, &p, sizeof(b), " mode=", (uint32_t)(s_mode < 0 ? 0 : s_mode));
+    lut17_diag_kv(b, &p, sizeof(b), " rdy=", (uint32_t)s_lut_ready);
+    lut17_diag_kv(b, &p, sizeof(b), " pk=", (uint32_t)(s_picker_key < 0 ? 0 : s_picker_key));
+    str_append(b, &p, sizeof(b), "\n");
+    s_api->log_str(b);
+}
+
 /* Safe s5_sched periodic timer (50 ms): executes deferred SD LUT rescan outside OSD render priority */
 static void lut17_timer_cb(void *ctx, uint32_t now_ms) {
     (void)ctx;
+    /* 开机兜底：目录重建 / 当前 LUT 恢复如果开机时没跑成（SD 尚未就绪、延迟任务没被泵、
+     * 重配置锁被占），这里按 400ms 间隔有上限地重试，跑成即停，不拖慢日常开机。 */
+    if (s_boot_retry_left && !s_unloading) {
+        uint32_t hw = now_ms ? now_ms : *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+        if (hw == 0u || (uint32_t)(hw - s_boot_retry_ms) >= LUT17_BOOT_RETRY_GAP) {
+            s_boot_retry_ms = hw;
+            if (!s_enabled) {
+                s_boot_retry_left = 0u;
+            } else if (s_lut_ready) {
+                /* 只有真正把当前 LUT 建起来才算完成。别用"目录里已经有文件 + 没开 LUT"提前收工：
+                 * 开机头一次扫盘经常只看到目录缓存里的一部分（实测 cat=3），那时 s_mode 还是 0，
+                 * 以前就是这样误判成"没事可做"，把后面的重试全停了。 */
+                s_boot_retry_left = 0u;
+                lut17_boot_log("boot-ok");
+            } else {
+                s_boot_retry_left--;
+                if (lut17_reconfig_enter()) {
+                    s_catalog_deferred = 0u;
+                    scan_sd_luts();
+                    lut17_restore_active_lut_kv();
+                    apply_current_mode();
+                    lut17_sync_photo_state();
+                    sync_liveview_isp();
+                    lut17_reconfig_leave();
+                    lut17_boot_log("retry");
+                } else {
+                    lut17_boot_log("retry-lock");
+                }
+            }
+        }
+    }
+    if (s_kv_flush_pending && !s_unloading) {
+        /* Picker still open: wait for the scroll to settle; collapsed: flush on the next tick */
+        if (!s_picker_open || ++s_kv_flush_wait >= KV_FLUSH_DEBOUNCE_TICKS) {
+            if (s_api && s_api->kv_flush)
+                (void)s_api->kv_flush();
+            s_kv_flush_pending = 0u;
+            s_kv_flush_wait    = 0u;
+        }
+    }
     if (s_rescan_due && !s_unloading) {
         if (lut17_reconfig_try_enter()) {
             s_rescan_due = 0u;
@@ -4695,6 +4786,21 @@ static void lut17_save_active_lut_kv(void) {
     (void)s_api->kv_set_str(s_kv, "active_lut", val);
     if (s_api->ui_mark_cfg_dirty)
         s_api->ui_mark_cfg_dirty();
+    /* Menu path is flushed by s5_ui_close(); picker path needs its own flush to SD */
+    s_kv_flush_pending = 1u;
+    s_kv_flush_wait    = 0u;
+}
+
+/* Picker strength tweak: the framework only writes a PERSIST item's key (_ui.<item_id>) inside
+ * s5_ui_cfg_save() on menu close, so a picker-side change would be lost on power cycle.
+ * Mirror the item value into its own KV key and request the debounced flush. */
+static void lut17_persist_strength_kv(void) {
+    if (s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32)
+        (void)s_api->kv_set_i32(s_kv, "_ui.3", s_strength);   /* item_id 3 = LUT 强度 */
+    if (s_api && s_api->ui_mark_cfg_dirty)
+        s_api->ui_mark_cfg_dirty();
+    s_kv_flush_pending = 1u;
+    s_kv_flush_wait    = 0u;
 }
 
 static void lut17_restore_active_lut_kv(void) {
@@ -4931,6 +5037,15 @@ static void set_picker_key(void *ctx, int32_t v) {
         (void)s_api->ui_set_hud_visible(s_hud_h, active);
     if (s_key_h != S5_KEY_INVALID_HANDLE && s_api && s_api->key_set_active)
         (void)s_api->key_set_active(s_key_h, active);
+}
+
+static void set_badge_pos(void *ctx, int32_t v) {
+    (void)ctx;
+    if (v < 0) v = 0;
+    if (v > BADGE_POS_BR) v = BADGE_POS_BR;
+    s_badge_pos = v;
+    if (!s_unloading)
+        lut17_invalidate_hud();
 }
 
 static void format_picker_key(void *ctx, char *buf, uint32_t max_len) {
@@ -5179,8 +5294,27 @@ static void lut17_hud_render_badge(int32_t surf_w, int32_t surf_h) {
 
     int32_t pill_h = 34;
     int32_t pill_w = 28 + tw + 12;
-    int32_t px = 24;
-    int32_t py = (surf_h >= 240) ? (surf_h - 114) : 12;
+    int32_t px, py;
+    switch (s_badge_pos) {
+    case BADGE_POS_TR:                     /* 右上：状态行下方，右对齐 */
+        px = surf_w - 24 - pill_w;
+        py = 64;
+        break;
+    case BADGE_POS_BL:                     /* 左下：旧位置，会压住音频电平表 */
+        px = 24;
+        py = (surf_h >= 240) ? (surf_h - 114) : 12;
+        break;
+    case BADGE_POS_BR:                     /* 右下：右边距加宽，让开触控标签栏 */
+        px = surf_w - 60 - pill_w;
+        py = (surf_h >= 240) ? (surf_h - 114) : 12;
+        break;
+    case BADGE_POS_TL:
+    default:                               /* 左上：状态行下方（默认） */
+        px = 24;
+        py = 64;
+        break;
+    }
+    if (px < 12) px = 12;
     if (py < 12) py = 12;
 
     s_api->gfx_fill_rrect(px - 1, py - 1, pill_w + 2, pill_h + 2, 18, 0xFFFFFF30u);
@@ -5335,19 +5469,34 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     s_api->gfx_fill_rrect(knob_x, bar_y - 3, 12, 12, 6, 0xF4F6F9FFu);
 }
 
+static int lut17_read_screen(S5ScreenState *st) {
+    if (!s_api ||
+        s_api->struct_size < (uint32_t)(offsetof(S5CoreApi, key_get_screen_state) +
+                                        sizeof(s_api->key_get_screen_state)) ||
+        !s_api->key_get_screen_state)
+        return 0;
+    st->scope_mask = 0u; st->screen_id = 0u; st->disp_mode = 0u; st->is_live_shooting = 0u;
+    (void)s_api->key_get_screen_state(st);
+    return 1;
+}
+
 static int lut17_is_live_shooting(void) {
-    if (s_api) {
-        if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, is_live_shooting_view) +
-                                             sizeof(s_api->is_live_shooting_view)) &&
-            s_api->is_live_shooting_view) {
-            return s_api->is_live_shooting_view();
-        }
-        if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_get_screen_state) +
-                                             sizeof(s_api->key_get_screen_state)) &&
-            s_api->key_get_screen_state) {
-            S5ScreenState st;
-            return (s_api->key_get_screen_state(&st) == S5_KEY_SCOPE_LIVEVIEW) ? 1 : 0;
-        }
+    /* 实测（DC-S5 V2.90）：取景屏 screen_id=0x1001；系统菜单=0x0001；卡槽对话框=0x10AB；
+     * 回放=0x3xxx；USB/联机=0x5004。所以门控只认 screen_id==0x1001（外加排除回放 disp_mode==2），
+     * 不再要求 busy==0 / lv_act==1 / disp_en!=0 / disp_supp==0 —— 自动对焦镜头开机后这些字段要等
+     * 第一次操作才置位，原先的严格判据会让徽标"按一下才出现"；而只看 0xF000/0x7000 段又会把
+     * 菜单（0x0001）漏掉，导致徽标压到菜单上。 */
+    S5ScreenState st;
+    if (lut17_read_screen(&st)) {
+        if (st.disp_mode == 2u) return 0;        /* 回放 / 自动回看 */
+        if (st.screen_id != 0x1001u) return 0;   /* 只有取景屏才画 */
+        return 1;
+    }
+    if (s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, is_live_shooting_view) +
+                                         sizeof(s_api->is_live_shooting_view)) &&
+        s_api->is_live_shooting_view) {
+        return s_api->is_live_shooting_view();
     }
     return (s5_lv_read_disp_mode(&s_lv) != 2u) ? 1 : 0;
 }
@@ -5365,9 +5514,36 @@ static int lut17_has_active_picker(void) {
 
 static void lut17_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     (void)ctx;
-    if (s_unloading || !s_api || !s_api->gfx_fill_rrect || !s_api->gfx_draw_text || !s_api->gfx_measure_text)
+    if (!s_api || !s_api->gfx_fill_rrect || !s_api->gfx_draw_text || !s_api->gfx_measure_text)
         return;
-    if (!lut17_is_live_shooting() || !lut17_has_active_picker()) {
+    /* 诊断：只在"被哪一条挡住"发生变化时打一行，最多 24 行，避免刷爆 4KB 环形日志 */
+    uint32_t m = 0u;
+    if (s_unloading)                m |= 1u;
+    if (!lut17_is_live_shooting())  m |= 2u;
+    if (!lut17_has_active_picker()) m |= 4u;
+    if (!s_enabled)                 m |= 8u;
+    if (!s_lut_ready)               m |= 16u;
+    if (s_mode <= 0)                m |= 32u;
+    if (m != s_diag_mask && s_diag_cnt < 24u) {
+        s_diag_mask = m;
+        s_diag_cnt++;
+        char b[120];
+        uint32_t p = 0u;
+        str_append(b, &p, sizeof(b), "[lut17] hud m=");
+        str_append_u32(b, &p, sizeof(b), m);
+        S5ScreenState st;
+        if (lut17_read_screen(&st)) {
+            str_append(b, &p, sizeof(b), " scr=0x");
+            str_append_hex32(b, &p, sizeof(b), st.screen_id);
+            lut17_diag_kv(b, &p, sizeof(b), " dm=", st.disp_mode);
+        }
+        lut17_diag_kv(b, &p, sizeof(b), " cat=", (uint32_t)s_catalog_cnt);
+        lut17_diag_kv(b, &p, sizeof(b), " mode=", (uint32_t)(s_mode < 0 ? 0 : s_mode));
+        lut17_diag_kv(b, &p, sizeof(b), " rdy=", (uint32_t)s_lut_ready);
+        str_append(b, &p, sizeof(b), "\n");
+        if (s_api->log_str) s_api->log_str(b);
+    }
+    if (m) {
         s_picker_open = 0u;
         return;
     }
@@ -5422,14 +5598,12 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
     }
     if (key == S5_UI_KEY_LEFT) {
         set_strength(0, s_strength - 5);
-        if (s_api && s_api->ui_mark_cfg_dirty)
-            s_api->ui_mark_cfg_dirty();
+        lut17_persist_strength_kv();
         return 1;
     }
     if (key == S5_UI_KEY_RIGHT) {
         set_strength(0, s_strength + 5);
-        if (s_api && s_api->ui_mark_cfg_dirty)
-            s_api->ui_mark_cfg_dirty();
+        lut17_persist_strength_kv();
         return 1;
     }
     if (key == S5_UI_KEY_CENTER || key == S5_UI_KEY_SET || lut17_is_trigger_key(key)) {
@@ -5613,6 +5787,11 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     s_catalog_deferred = 1u;
     if (!s_enabled)
         s_mode = MODE_OFF;
+    /* 开机兜底重试 + 诊断计数归零（热重载后也要重新武装） */
+    s_boot_retry_left = LUT17_BOOT_RETRY_MAX;
+    s_boot_retry_ms   = 0u;
+    s_diag_mask       = 0xFFFFFFFFu;
+    s_diag_cnt        = 0u;
 
     /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (zero global inline hooks!) */
     if (api->hook_bl(S5_VA_LV_HLG_GATE_CALL, (void *)lut17_lv_hlg_gate,
@@ -5738,6 +5917,13 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
         .label = "刷新LUT列表",
         .on_action = on_rescan_luts,
     };
+    static const S5UiItemSpec it_bpos = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 14u, .kind = S5_UI_ENUM,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "屏幕提示位置",
+        .enum_labels = BADGE_POS_LABELS, .enum_count = 4u,
+        .ctx = &s_badge_pos, .get_val = get_i32, .set_val = set_badge_pos,
+    };
 
     /* Page 1 (rows 0..5): daily shooting workflow controls */
     if (api->ui_register_item(l1, &it_en)     < 0) return -10;
@@ -5755,6 +5941,8 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     if (api->ui_register_item(l1, &it_picker) < 0) return -21;
     /* Page 3 (row 12): live SD/LUMIX Lab LUT catalog rescan */
     if (api->ui_register_item(l1, &it_rescan) < 0) return -22;
+    /* Page 3 (row 13): on-screen LUT badge placement */
+    if (api->ui_register_item(l1, &it_bpos)   < 0) return -23;
 
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_register_action) + sizeof(api->key_register_action)) &&
         api->key_register_action) {
@@ -5810,15 +5998,20 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
         s_hb_timer = api->sched_add_timer(50u, lut17_timer_cb, 0);
 
     api->log_str("[lut17] initialized (CDU A/B + NEON + 3-Core SMP + PMU Profiler)\n");
+    lut17_boot_log("init");
     return 0;
 }
 
 static void lut17_boot_hydrate_cb(void *ctx) {
     (void)ctx;
-    if (s_unloading || !s_enabled || !s_catalog_deferred)
+    if (s_unloading || !s_enabled || !s_catalog_deferred) {
+        lut17_boot_log("hydrate-skip");
         return;
-    if (!lut17_reconfig_enter())
+    }
+    if (!lut17_reconfig_enter()) {
+        lut17_boot_log("hydrate-lock");
         return;
+    }
     if (!s_unloading && s_enabled && s_catalog_deferred) {
         s_catalog_deferred = 0u;
         scan_sd_luts();
@@ -5826,6 +6019,7 @@ static void lut17_boot_hydrate_cb(void *ctx) {
         apply_current_mode();
         lut17_sync_photo_state();
         sync_liveview_isp();
+        lut17_boot_log("hydrate");
         if (!s_unloading && s_api && s_api->ui_invalidate &&
             ((s_api->ui_is_open && s_api->ui_is_open()) || s_picker_open))
             s_api->ui_invalidate();
@@ -5835,12 +6029,15 @@ static void lut17_boot_hydrate_cb(void *ctx) {
 
 static void lut17_on_config_ready(const S5PluginCtx *ctx) {
     (void)ctx;
-    if (!s_enabled || !s_catalog_deferred || s_unloading)
-        return;
-    if (s_api && s_api->sched_post_deferred &&
-        s_api->sched_post_deferred(0u, S5_SCHED_PRIO_HIGH, lut17_boot_hydrate_cb, 0) == 0) {
+    if (!s_enabled || !s_catalog_deferred || s_unloading) {
+        lut17_boot_log("cfg-skip");
         return;
     }
+    /* 冷开机（未按任何键、也未经 USB 弹窗）时 uiTSK 心跳还没跑起来，s5_sched 的
+     * deferred job 根本不会被执行 —— 实测只有"碰一下相机"后才补上，表现为开机后
+     * 徽标和取景 LUT 都不出现。所以这里必须在插件配置线程上同步做掉：此刻核心刚
+     * 读完 A:\MODS\LIST.TXT，SD 已经挂好，扫目录 + 恢复当前 LUT 约 37 ms，代价可接受。 */
+    lut17_boot_log("cfg-direct");
     lut17_boot_hydrate_cb(0);
 }
 
