@@ -34,6 +34,11 @@
 #define S5_VA_LV_STYLE_GATE_CALL  0x066AE7C4u /* BL 0x066A07F4 inside 0x066AE6EC */
 #define S5_VA_LV_LUT_APPLY_CALL   0x066AE7DCu /* BL 0x066AE6BC inside 0x066AE6EC */
 #define S5_FN_LV_LUT_APPLY        0x066AE6BDu /* Thumb |1 */
+/* lv_lut_apply(slot,0,0) is a NO-OP: with lcd_en==0 it simply skips the LCD branch (and the
+ * same for HDMI). The only way to actually switch the plane 3D-LUT off is to call the two
+ * plane setters directly with enable=0 - that is what makes the next enable re-fetch Slot 1. */
+#define S5_FN_LV_LCD_SET         0x066AE541u /* Thumb |1 -> 0x066AE540 (enable, slot) LCD  plane 3D-LUT setter */
+#define S5_FN_LV_HDMI_SET        0x066AE4FFu /* Thumb |1 -> 0x066AE4FE (enable, slot) HDMI plane 3D-LUT setter */
 
 #define S5_VA_LV_PHOTO_STYLE      0x08CC1864u
 #define S5_VA_LV_SLOT_PTRS        0x08A9D47Cu /* uint32_t[8]: Slot 1..4 0xBEEF pointers */
@@ -50,6 +55,7 @@
 
 typedef int  (*s5_lv_style_fn)(uint32_t style);
 typedef void (*s5_lv_apply_fn)(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en);
+typedef void (*s5_lv_plane_fn)(uint32_t enable, uint32_t slot);
 
 #ifdef S5_HOST_TEST
 /* Optional mock hardware register block for Gate 2 host-native state-machine tests */
@@ -61,6 +67,7 @@ typedef struct {
     uint8_t        hdmi_dirty;
     uint8_t        suppress;
     uint8_t        photo_style;
+    uint32_t       plane_set_calls;   /* how many times the plane setters were called */
     s5_lv_apply_fn direct_apply_fn;
 } S5LvMockHw;
 #endif
@@ -72,6 +79,7 @@ typedef struct {
     uint32_t         saved_slot1;
     uint32_t         apply_hits;
     uint32_t         defer_hits;
+    uint32_t         plane_off_hits; /* real plane 3D-LUT OFF calls (re-fetch trigger) */
     uint8_t          applied;        /* 1 while plugin owns hardware Slot 1 */
     uint8_t          pending_dirty;  /* 1 when new beef table awaits suppression clear */
     uint8_t          pending_disable;/* 1 when deferred disable awaits suppression clear */
@@ -90,6 +98,7 @@ static inline void s5_lv_lut_init(S5LvLutState *st, const S5CoreApi *api,
     st->saved_slot1     = 0u;
     st->apply_hits      = 0u;
     st->defer_hits      = 0u;
+    st->plane_off_hits  = 0u;
     st->applied         = 0u;
     st->pending_dirty   = 0u;
     st->pending_disable = 0u;
@@ -200,6 +209,20 @@ static inline void s5_lv_call_fw_apply(S5LvLutState *st, uint32_t slot,
 #endif
 }
 
+/* Switch both planes' 3D-LUT to enable=0/1 for the given slot. Needed because
+ * lv_lut_apply(slot,0,0) never reaches the plane setters at all. */
+static inline void s5_lv_call_plane_set(S5LvLutState *st, uint32_t enable, uint32_t slot) {
+    if (st && enable == 0u) st->plane_off_hits++;
+#ifdef S5_HOST_TEST
+    (void)slot;
+    if (st && st->mock_hw) st->mock_hw->plane_set_calls++;
+#else
+    (void)st;
+    ((s5_lv_plane_fn)(uintptr_t)S5_FN_LV_LCD_SET)(enable, slot);
+    ((s5_lv_plane_fn)(uintptr_t)S5_FN_LV_HDMI_SET)(enable, slot);
+#endif
+}
+
 /* Synchronize hardware Live View 9^3 LUT state immediately (called from UI toggles / deinit).
  * want_enable: caller evaluated (enabled && lv_sync && beef_ready && beef_valid && style_matches). */
 static inline void s5_lv_lut_sync(S5LvLutState *st, int want_enable) {
@@ -230,6 +253,13 @@ static inline void s5_lv_lut_sync(S5LvLutState *st, int want_enable) {
     }
 
     st->pending_disable = 0u;
+    if ((st->pending_dirty || st->boot_sync) && disp_mode != 2u && suppressed == 0u) {
+        /* Table content changed (or this is the first push after boot): switch the plane 3D-LUT
+         * OFF for real before re-binding. Only a real OFF makes the following enable re-fetch
+         * Slot 1 - which is why "one photo" (playback turns the LUT off) always cured the yellow
+         * shadows while a bare apply(1,1,1) never did. Never pre-zero the VA_TYPE registers. */
+        s5_lv_call_plane_set(st, 0u, 1u);
+    }
     s5_lv_lut_bind_slot1(st);
     st->applied = 1u;
 
@@ -286,6 +316,10 @@ static inline void s5_lv_lut_on_apply(S5LvLutState *st,
     uint8_t disp_mode = s5_lv_read_disp_mode(st);
     if (disp_mode != 2u) {
         if (st && want_lv_enable && s5_lv_lut_beef_valid(st)) {
+            if ((st->pending_dirty || st->boot_sync) && s5_lv_read_suppress(st) == 0u) {
+                /* Same real OFF as in s5_lv_lut_sync(), before the re-bind. */
+                s5_lv_call_plane_set(st, 0u, 1u);
+            }
             s5_lv_lut_bind_slot1(st);
             if (s5_lv_read_suppress(st) == 0u) {
                 if (st->pending_dirty || st->boot_sync) {

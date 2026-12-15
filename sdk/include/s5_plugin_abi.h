@@ -263,6 +263,9 @@ typedef struct {
     /* Sys v2 unified debug-log control (ABI v3.2) */
     int           (*log_is_enabled)(void);
     int           (*log_flush)(void);
+    /* 批量矩形（ABI v3.3）。追加在结构末尾：卡上旧插件按旧偏移读前面的字段，
+     * 中间插字段会让它们全部错位。 */
+    void          (*gfx_fill_rects)(const int16_t *xywh, uint32_t n, uint32_t rgba8);
 } S5CoreApi;
 
 /* ============================================================================
@@ -403,6 +406,10 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->ui_mark_cfg_dirty = ui->mark_cfg_dirty; out->ui_toast = ui->toast;
         out->ui_show_dialog = ui->show_dialog; out->ui_close_dialog = ui->close_dialog;
         out->ui_is_open = ui->is_open; out->ui_open = ui->open; out->ui_close = ui->close;
+        /* ABI v3.3：老核心的 S5UiSvc 没有这个字段，struct_size 兜不到就留空 */
+        if (ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, gfx_fill_rects) +
+                                          sizeof(ui->gfx_fill_rects)))
+            out->gfx_fill_rects = ui->gfx_fill_rects;
     }
     if (key && key->struct_size >= (uint32_t)sizeof(S5KeySvc)) {
         out->key_register = key->register_hook; out->key_unregister = key->unregister_hook;

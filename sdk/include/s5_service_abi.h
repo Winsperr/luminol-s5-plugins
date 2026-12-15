@@ -152,6 +152,9 @@ typedef struct {
     int        (*is_open)(void);
     void       (*open)(S5UiHandle page);
     void       (*close)(int save_cfg);
+    /* 追加字段：批量矩形（ABI v3.3）。必须留在结构末尾——卡上旧插件按旧偏移读前面
+     * 的字段，中间插一个字段会让它们全部错位。 */
+    void       (*gfx_fill_rects)(const int16_t *xywh, uint32_t n, uint32_t rgba8);
 } S5UiSvc;
 
 /* --- 8. Physical Key Interception & Rebindable Action Registry --- */

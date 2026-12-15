@@ -149,6 +149,7 @@ static const S5UiSvc g_svc_ui = {
     .is_open              = s5_ui_is_open,
     .open                 = s5_ui_open,
     .close                = s5_ui_close,
+    .gfx_fill_rects       = s5_ui_gfx_fill_rects,
 };
 
 static const S5KeySvc g_svc_key = {

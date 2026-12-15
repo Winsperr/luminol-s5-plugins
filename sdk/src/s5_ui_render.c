@@ -105,6 +105,7 @@
 #define S5_FDL_REOPEN_MAX_FAILS      6u          /* Exponential backoff cap (250ms..8000ms) */
 #define S5_FDL_SIZE_MAIN             32u         /* Style 0: Header / list labels & values (real-LCD ergonomics) */
 #define S5_FDL_SIZE_SUB              24u         /* Style 1: Sub-captions / toast / paging hints */
+#define S5_FDL_SIZE_BIG              40u         /* Style 2: 大号标题（lut17 快捷选择器主名称） */
 
 /* IEEE-754 float32 color constants (passed as uint32_t bit-patterns via softfp OpenVG ABI)
  * Pure neutral charcoal hierarchy (#000000/#141414/#1F1F1F/#282828/#383838) + Panasonic Amber (#FFB316) signal */
@@ -462,7 +463,9 @@ static uint32_t ui_color_rgba(uint32_t color_id) {
 }
 
 static uint8_t ui_style_px(uint32_t style) {
-    return (style == 1u) ? S5_FDL_SIZE_SUB : S5_FDL_SIZE_MAIN;
+    if (style == 1u) return S5_FDL_SIZE_SUB;
+    if (style == 2u) return S5_FDL_SIZE_BIG;
+    return S5_FDL_SIZE_MAIN;
 }
 
 /* Exact vertical centering for real DC-S5 FDL vector font:
@@ -1336,6 +1339,63 @@ void s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r,
         ui_draw_rect(s_cur_surf_h, x, y, w, h, VG_FILL_PATH);
     else
         ui_draw_rrect(s_cur_surf_h, x, y, w, h, r, VG_FILL_PATH);
+}
+
+/* 一次画 n 个同色实心矩形：整个批次合成一条路径，只发一次 draw_path_dmp。
+ * 插件侧逐个调 fill_rrect 画小位图要几百次调用（HUD 是 30fps，会拖帧），
+ * 这里把 n 个矩形写成 n 个闭合子路径，坐标与 ui_draw_rect 完全同一套（y 翻转）。 */
+#define S5_GFX_RECT_BATCH_MAX 256u
+
+void s5_ui_gfx_fill_rects(const int16_t *xywh, uint32_t n, uint32_t rgba8) {
+    if (!g_ui_state.gpu_ready || !g_ui_state.paint_fill)
+        return;
+    if (!xywh || n == 0u)
+        return;
+    if (n > S5_GFX_RECT_BATCH_MAX) n = S5_GFX_RECT_BATCH_MAX;
+
+    uint32_t col[4] = {
+        ui_u8_to_f32((uint8_t)((rgba8 >> 24) & 0xFFu)),
+        ui_u8_to_f32((uint8_t)((rgba8 >> 16) & 0xFFu)),
+        ui_u8_to_f32((uint8_t)((rgba8 >>  8) & 0xFFu)),
+        ui_u8_to_f32((uint8_t)((rgba8      ) & 0xFFu)),
+    };
+    ui_set_solid(g_ui_state.paint_fill, col);
+
+    /* 每个矩形都是同一段 5 个段类型，段表只填一次 */
+    static uint8_t segs[5u * S5_GFX_RECT_BATCH_MAX];
+    static int16_t coords[8u * S5_GFX_RECT_BATCH_MAX];
+    static uint8_t segs_ready = 0u;
+    if (!segs_ready) {
+        for (uint32_t i = 0u; i < S5_GFX_RECT_BATCH_MAX; ++i) {
+            segs[i * 5u + 0u] = SEG_MOVE_TO;
+            segs[i * 5u + 1u] = SEG_LINE_TO;
+            segs[i * 5u + 2u] = SEG_LINE_TO;
+            segs[i * 5u + 3u] = SEG_LINE_TO;
+            segs[i * 5u + 4u] = SEG_CLOSE;
+        }
+        segs_ready = 1u;
+    }
+
+    const int32_t surf_h = s_cur_surf_h;
+    uint32_t m = 0u;                       /* 真正画出去的矩形数（空矩形跳过，段表不能留洞） */
+    for (uint32_t i = 0u; i < n; ++i) {
+        const int32_t x = xywh[i * 4u + 0u];
+        const int32_t y = xywh[i * 4u + 1u];
+        const int32_t w = xywh[i * 4u + 2u];
+        int32_t       h = xywh[i * 4u + 3u];
+        if (w <= 0 || h <= 0) continue;
+        if (s_ui_anam && h < 2) h = 2;     /* 与 ui_draw_rect 一致：压半后 1px 行会整条消失 */
+        int16_t *c = &coords[m * 8u];
+        c[0] = (int16_t)x;         c[1] = (int16_t)(surf_h - y - h);
+        c[2] = (int16_t)(x + w);   c[3] = (int16_t)(surf_h - y - h);
+        c[4] = (int16_t)(x + w);   c[5] = (int16_t)(surf_h - y);
+        c[6] = (int16_t)x;         c[7] = (int16_t)(surf_h - y);
+        m++;
+    }
+    if (m == 0u) return;
+
+    s5_fw_vg_draw_path_dmp(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0,
+                           (int32_t)(5u * m), segs, coords, VG_FILL_PATH);
 }
 
 void s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8) {

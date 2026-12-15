@@ -95,6 +95,8 @@ static int32_t s_pos       = 0;              /* 0=左下 1=下中 2=右下 */
 static int32_t s_opacity   = WM_OP_DEF;      /* 10..100 % */
 static int32_t s_width_pm[WM_SLOTS];           /* per-icon width, per-mille of frame width */
 static int32_t s_orient    = 0;              /* 0=横拍 1=竖拍 (camera top LEFT, grip down) */
+static int32_t s_preview   = 1;              /* 取景预览开关，item_id 10，默认开 */
+static uint32_t s_pv_key   = 0u;             /* 取景预览的版式签名：变了才重建 */
 static int32_t s_bot_dpm   = WM_BOT_DPM_DEF; /* 文字底边距: text line only, up (+) / down (-) */
 
 static char        s_name[WM_SLOTS][WM_NAME_MAX];   /* labels from A:\WM\NAMES.TXT */
@@ -1091,6 +1093,8 @@ static void wm_notify_cfg(void) {
     if (s_api->photo_notify_cfg_changed) s_api->photo_notify_cfg_changed(s_photo_h);
 }
 
+static void wm_half_hud_sync(void);
+
 static void wm_ui_set_enabled(void *ctx, int32_t v) {
     (void)ctx;
     int en = v ? 1 : 0;
@@ -1100,6 +1104,7 @@ static void wm_ui_set_enabled(void *ctx, int32_t v) {
     wm_half_apply_active();          /* 半格开着时关水印也不能把回调摘掉 */
     if (en && s_load_state != WM_LOAD_OK) wm_kick_load();
     wm_notify_cfg();
+    wm_half_hud_sync();              /* 水印开关决定取景预览画不画 */
 }
 
 static void wm_ui_set_slot(void *ctx, int32_t v) {
@@ -1254,15 +1259,27 @@ static int wm_on_action_panel(void *ctx, const S5KeyEvent *ev) {
     return S5_KEY_CONSUME;
 }
 
-/* Bound in Luminol 全局设置 -> 按键映射: flips 横拍 <-> 竖拍. */
+/* Bound in Luminol 全局设置 -> 按键映射: one key cycles 横拍 -> 竖拍 -> 关闭 -> 横拍. */
 static int wm_on_action_orient(void *ctx, const S5KeyEvent *ev) {
     (void)ctx; (void)ev;
-    s_orient = wm_orient_of() ? 0 : 1;
+    if (!s_enabled) {                                  /* 关 -> 横拍 */
+        s_enabled = 1;
+        s_orient  = 0;
+    } else if (wm_orient_of() == 0) {                  /* 横拍 -> 竖拍 */
+        s_orient = 1;
+    } else {                                           /* 竖拍 -> 关 */
+        s_enabled = 0;
+    }
     wm_dsb();
+    wm_half_apply_active();                            /* 关水印时半格开着也不能摘回调 */
+    if (s_enabled && s_load_state != WM_LOAD_OK) wm_kick_load();
     wm_notify_cfg();
-    wm_persist_item(9u, s_orient);                  /* item_id 9 = 画面方向 */
+    wm_persist_item(1u, s_enabled);                    /* item_id 1 = 启用水印 */
+    wm_persist_item(9u, s_orient);                     /* item_id 9 = 画面方向 */
+    wm_half_hud_sync();                                /* 预览跟着开关走 */
     if (s_api && s_api->ui_toast)
-        s_api->ui_toast(s_orient ? "直出水印：竖拍" : "直出水印：横拍", 1500u);
+        s_api->ui_toast(!s_enabled ? "直出水印：关"
+                                   : (s_orient ? "直出水印：竖拍" : "直出水印：横拍"), 1500u);
     if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
     return S5_KEY_CONSUME;
 }
@@ -1270,6 +1287,7 @@ static int wm_on_action_orient(void *ctx, const S5KeyEvent *ev) {
 static void wm_ui_action_reload(void *ctx) {
     (void)ctx;
     s_load_state = WM_LOAD_IDLE;
+    s_pv_key     = 0u;                      /* 素材可能换了：取景预览强制重建 */
     wm_kick_load();
     if (s_api && s_api->ui_toast) s_api->ui_toast("正在重新加载水印图标", 1200u);
 }
@@ -2610,6 +2628,353 @@ static void half_dim_rect(int32_t x0, int32_t y0, int32_t w, int32_t h) {
         s_api->gfx_fill_rrect(x0, y0, w, h, 0, 0x00000012u);
 }
 
+/* ============================================================================
+ * 取景预览：水印按成片同一套版式画在取景器里，拍照前就能看到位置和样式
+ * ============================================================================
+ * 插件 ABI 只有矩形和文字，没有图像 blit；核心这次加了"一次画 n 个同色矩形"的批量
+ * 接口（gfx_fill_rects）。预览因此量化成 ≤24 个颜色桶：每个桶一次批量绘制，行内同桶
+ * 像素并成一段（RLE）。几何全部走 wm_layout_build + 与成片相同的采样映射（竖拍时
+ * Xd = 行、Yd = 宽-1-列），所以预览和成片是同一套坐标，不会"预览在这、成片在那"。
+ *
+ * 重建只在版式签名变化时做一次（换图标 / 换方向 / 换屏幕尺寸…），平时每帧只是按桶重放。
+ * 缓冲区全部放静态区：插件栈必须 < 1 KiB，HUD 回调里不能开大数组。 */
+#define WM_PV_MAX_RUNS     768u
+#define WM_PV_MAX_BUCKETS  24u
+#define WM_PV_MAX_RECT     256u   /* 与核心 S5_GFX_RECT_BATCH_MAX 一致 */
+#define WM_PV_SAMPLES      256u
+#define WM_PV_NOBUCKET     0xFFu
+#define WM_PV_MIN_ALPHA    10u    /* 淡到这个程度以下直接不画，免得整幅预览都是噪点 */
+
+static int16_t  s_pv_runs[4u * WM_PV_MAX_RUNS];      /* 每段 4 个 int16：x, y, w, h */
+static int16_t  s_pv_tmp[4u * WM_PV_MAX_RUNS];
+static uint8_t  s_pv_runb[WM_PV_MAX_RUNS];
+static uint32_t s_pv_nrun = 0u;
+static uint32_t s_pv_nb   = 0u;
+static uint32_t s_pv_col[WM_PV_MAX_BUCKETS];         /* 0xRRGGBBAA */
+static uint16_t s_pv_first[WM_PV_MAX_BUCKETS];
+static uint16_t s_pv_cnt[WM_PV_MAX_BUCKETS];
+static uint32_t s_pv_fill[WM_PV_MAX_BUCKETS];
+static uint8_t  s_pv_ready = 0u;
+static uint8_t  s_pv_log_left = 8u;
+static uint32_t s_pv_builds = 0u;
+
+static uint8_t  s_pv_samp[WM_PV_SAMPLES * 4u];       /* 建调色板用的采样点 (r,g,b,a) */
+static uint32_t s_pv_cent[WM_PV_MAX_BUCKETS * 4u];
+static uint32_t s_pv_acc[WM_PV_MAX_BUCKETS * 4u];
+static uint32_t s_pv_nacc[WM_PV_MAX_BUCKETS];
+
+typedef struct {
+    int32_t x0, y0, x1, y1;                          /* 屏幕包围盒（含端点） */
+} WmPvBox;
+
+static int wm_pv_have_api(void) {
+    return s_api && s_api->gfx_fill_rects &&
+           s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, gfx_fill_rects) +
+                                            sizeof(s_api->gfx_fill_rects));
+}
+
+/* 水印矩形（显示空间）-> 屏幕包围盒。竖拍时显示空间的 X 是屏幕的行、Y 是"宽-1-列"，
+ * 与 wm_stamp_rotated 的映射一致。 */
+static void wm_pv_box(const WmGeom *g, uint32_t ori, int32_t ix0, int32_t iy0,
+                      uint32_t iw, int32_t surf_w, int32_t surf_h,
+                      WmPvBox *bx) {
+    if (ori == 0u) {
+        bx->x0 = ix0 + (int32_t)g->ox;
+        bx->y0 = iy0 + (int32_t)g->oy;
+        bx->x1 = bx->x0 + (int32_t)g->tw - 1;
+        bx->y1 = bx->y0 + (int32_t)g->th - 1;
+    } else {
+        bx->y0 = iy0 + (int32_t)g->ox;
+        bx->y1 = bx->y0 + (int32_t)g->tw - 1;
+        bx->x1 = ix0 + (int32_t)iw - 1 - (int32_t)g->oy;
+        bx->x0 = bx->x1 - (int32_t)g->th + 1;
+    }
+    if (bx->x0 < 0) bx->x0 = 0;
+    if (bx->y0 < 0) bx->y0 = 0;
+    if (bx->x1 > surf_w - 1) bx->x1 = surf_w - 1;
+    if (bx->y1 > surf_h - 1) bx->y1 = surf_h - 1;
+}
+
+/* 屏幕像素 -> 素材采样。返回 alpha(0..255)；不在水印矩形内返回 0。 */
+static uint32_t wm_pv_px(const WmGeom *g, const uint8_t *a8, const uint8_t *rgb,
+                         uint32_t sw, uint32_t sh, uint32_t ori, uint32_t op,
+                         int32_t ix0, int32_t iy0, uint32_t iw,
+                         int32_t px, int32_t py,
+                         uint32_t *r, uint32_t *gg, uint32_t *b) {
+    uint32_t Xd, Yd;
+    if (ori == 0u) { Xd = (uint32_t)(px - ix0); Yd = (uint32_t)(py - iy0); }
+    else           { Xd = (uint32_t)(py - iy0); Yd = (uint32_t)(ix0 + (int32_t)iw - 1 - px); }
+    if (Xd < g->ox || Xd >= g->ox + g->tw || Yd < g->oy || Yd >= g->oy + g->th) return 0u;
+    const uint32_t a = wm_sample(a8, rgb, sw, sh,
+                                 (Xd - g->ox) * g->step_x, (Yd - g->oy) * g->step_y,
+                                 r, gg, b);
+    return (a * op) / 100u;
+}
+
+static uint32_t wm_pv_dist(const uint32_t *c, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    const uint32_t dr = (c[0] > r) ? c[0] - r : r - c[0];
+    const uint32_t dg = (c[1] > g) ? c[1] - g : g - c[1];
+    const uint32_t db = (c[2] > b) ? c[2] - b : b - c[2];
+    const uint32_t da = (c[3] > a) ? c[3] - a : a - c[3];
+    return dr * dr + dg * dg + db * db + da * da;
+}
+
+static uint32_t wm_pv_nearest(uint32_t nb, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    uint32_t best = 0u, bestd = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < nb; ++i) {
+        const uint32_t d = wm_pv_dist(&s_pv_cent[i * 4u], r, g, b, a);
+        if (d < bestd) { bestd = d; best = i; }
+    }
+    return best;
+}
+
+/* 调色板：最远点初始化 + 6 轮 k-means（整数欧氏距离，颜色和 alpha 一起聚）。
+ * 桶数固定 ≤24 —— 每帧最多 24 次批量绘制，再多就要拖 HUD 的帧。 */
+static uint32_t wm_pv_kmeans(uint32_t ns) {
+    if (ns == 0u) return 0u;
+    const uint32_t nb = (ns < WM_PV_MAX_BUCKETS) ? ns : WM_PV_MAX_BUCKETS;
+
+    for (uint32_t j = 0u; j < 4u; ++j) s_pv_cent[j] = s_pv_samp[j];
+    for (uint32_t k = 1u; k < nb; ++k) {
+        uint32_t best = 0u, bestd = 0u;
+        for (uint32_t i = 0u; i < ns; ++i) {
+            const uint8_t *p = &s_pv_samp[i * 4u];
+            uint32_t dmin = 0xFFFFFFFFu;
+            for (uint32_t j = 0u; j < k; ++j) {
+                const uint32_t d = wm_pv_dist(&s_pv_cent[j * 4u], p[0], p[1], p[2], p[3]);
+                if (d < dmin) dmin = d;
+            }
+            if (dmin > bestd) { bestd = dmin; best = i; }
+        }
+        const uint8_t *p = &s_pv_samp[best * 4u];
+        for (uint32_t j = 0u; j < 4u; ++j) s_pv_cent[k * 4u + j] = p[j];
+    }
+
+    for (uint32_t it = 0u; it < 6u; ++it) {
+        for (uint32_t i = 0u; i < nb; ++i) {
+            for (uint32_t j = 0u; j < 4u; ++j) s_pv_acc[i * 4u + j] = 0u;
+            s_pv_nacc[i] = 0u;
+        }
+        for (uint32_t i = 0u; i < ns; ++i) {
+            const uint8_t *p = &s_pv_samp[i * 4u];
+            const uint32_t b = wm_pv_nearest(nb, p[0], p[1], p[2], p[3]);
+            for (uint32_t j = 0u; j < 4u; ++j) s_pv_acc[b * 4u + j] += p[j];
+            s_pv_nacc[b]++;
+        }
+        for (uint32_t i = 0u; i < nb; ++i) {
+            if (!s_pv_nacc[i]) continue;            /* 空桶保持原值 */
+            for (uint32_t j = 0u; j < 4u; ++j)
+                s_pv_cent[i * 4u + j] = s_pv_acc[i * 4u + j] / s_pv_nacc[i];
+        }
+    }
+    return nb;
+}
+
+/* 采样建调色板：按 stride 隔点取，最多 WM_PV_SAMPLES 个。 */
+static uint32_t wm_pv_collect(const WmGeom *g, const uint8_t *asset, uint32_t sw, uint32_t sh,
+                              uint32_t ori, uint32_t op, int32_t ix0, int32_t iy0,
+                              uint32_t iw, int32_t surf_w, int32_t surf_h,
+                              uint32_t ns, uint32_t stride) {
+    const uint8_t *a8 = asset, *rgb = asset + (sw * sh);
+    WmPvBox bx;
+    wm_pv_box(g, ori, ix0, iy0, iw, surf_w, surf_h, &bx);
+    if (bx.x1 < bx.x0 || bx.y1 < bx.y0) return ns;
+    const uint32_t w = (uint32_t)(bx.x1 - bx.x0 + 1);
+    const uint32_t h = (uint32_t)(bx.y1 - bx.y0 + 1);
+    for (uint32_t y = 0u; y < h; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            if (((y * w + x) % stride) != 0u) continue;
+            if (ns >= WM_PV_SAMPLES) return ns;
+            uint32_t r, gg, b;
+            const uint32_t a = wm_pv_px(g, a8, rgb, sw, sh, ori, op, ix0, iy0, iw,
+                                        bx.x0 + (int32_t)x, bx.y0 + (int32_t)y, &r, &gg, &b);
+            if (a < WM_PV_MIN_ALPHA) continue;
+            s_pv_samp[ns * 4u + 0u] = (uint8_t)r;
+            s_pv_samp[ns * 4u + 1u] = (uint8_t)gg;
+            s_pv_samp[ns * 4u + 2u] = (uint8_t)b;
+            s_pv_samp[ns * 4u + 3u] = (uint8_t)a;
+            ns++;
+        }
+    }
+    return ns;
+}
+
+static void wm_pv_push(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t b) {
+    if (w == 0u || h == 0u || b >= WM_PV_MAX_BUCKETS) return;
+    if (s_pv_nrun >= WM_PV_MAX_RUNS) return;       /* 超上限：调用方会降一档分辨率重来 */
+    int16_t *r = &s_pv_tmp[s_pv_nrun * 4u];
+    r[0] = (int16_t)x; r[1] = (int16_t)y; r[2] = (int16_t)w; r[3] = (int16_t)h;
+    s_pv_runb[s_pv_nrun] = (uint8_t)b;
+    s_pv_nrun++;
+}
+
+/* 逐行采样并把同桶像素并成一段。scale = 每个预览像素占几块屏幕像素（段数超上限时调用方
+ * 会加大它重来：照片式水印 1:1 采样能有上千段，HUD 是 30fps，段数必须封顶）。 */
+static void wm_pv_emit(const WmGeom *g, const uint8_t *asset, uint32_t sw, uint32_t sh,
+                       uint32_t ori, uint32_t op, int32_t ix0, int32_t iy0,
+                       uint32_t iw, int32_t surf_w, int32_t surf_h, uint32_t scale) {
+    const uint8_t *a8 = asset, *rgb = asset + (sw * sh);
+    WmPvBox bx;
+    wm_pv_box(g, ori, ix0, iy0, iw, surf_w, surf_h, &bx);
+    if (bx.x1 < bx.x0 || bx.y1 < bx.y0) return;
+    const uint32_t w = (uint32_t)(bx.x1 - bx.x0 + 1) / scale;
+    const uint32_t h = (uint32_t)(bx.y1 - bx.y0 + 1) / scale;
+    for (uint32_t y = 0u; y < h; ++y) {
+        const int32_t py = bx.y0 + (int32_t)(y * scale);
+        uint32_t rx = 0u, rn = 0u, rb = WM_PV_NOBUCKET;
+        for (uint32_t x = 0u; x <= w; ++x) {                /* 多跑一格把最后一段收尾 */
+            uint32_t b = WM_PV_NOBUCKET;
+            if (x < w) {
+                uint32_t r, gg, bb;
+                const uint32_t a = wm_pv_px(g, a8, rgb, sw, sh, ori, op, ix0, iy0, iw,
+                                            bx.x0 + (int32_t)(x * scale), py, &r, &gg, &bb);
+                if (a >= WM_PV_MIN_ALPHA) b = wm_pv_nearest(s_pv_nb, r, gg, bb, a);
+            }
+            if (b == rb) { if (b != WM_PV_NOBUCKET) rn++; continue; }
+            if (rn) wm_pv_push(bx.x0 + (int32_t)(rx * scale), py, rn * scale, scale, rb);
+            rx = x; rb = b; rn = (b == WM_PV_NOBUCKET) ? 0u : 1u;
+        }
+    }
+}
+
+/* 版式签名：这些量里任何一个变了，预览就得重建。 */
+static uint32_t wm_pv_sig(uint32_t iw, uint32_t ih) {
+    uint32_t k = 0x9E3779B9u;
+    k = k * 31u + (uint32_t)s_enabled;
+    k = k * 31u + (uint32_t)wm_orient_of();
+    k = k * 31u + (uint32_t)s_slot;
+    k = k * 31u + (uint32_t)s_pos;
+    k = k * 31u + (uint32_t)s_opacity;
+    k = k * 31u + (uint32_t)s_text_sel;
+    k = k * 31u + (uint32_t)wm_width_of_slot(s_slot);
+    k = k * 31u + (uint32_t)wm_bot_dpm_of();
+    k = k * 31u + (uint32_t)wm_text_hpm_of();
+    k = k * 31u + (uint32_t)wm_text_lpm_of();
+    k = k * 31u + (uint32_t)(uintptr_t)s_asset;
+    k = k * 31u + s_asset_w;
+    k = k * 31u + s_asset_h;
+    k = k * 31u + (uint32_t)(uintptr_t)s_tasset;
+    k = k * 31u + s_tasset_w;
+    k = k * 31u + s_tasset_h;
+    k = k * 31u + iw;
+    k = k * 31u + ih;
+    return k;
+}
+
+/* 按版式把预览重建一遍（只在签名变化时调用）。 */
+static void wm_pv_build(int32_t surf_w, int32_t surf_h, int32_t ix0, int32_t iy0,
+                        uint32_t iw, uint32_t ih) {
+    s_pv_ready = 0u;
+    s_pv_nrun  = 0u;
+    s_pv_nb    = 0u;
+    if (!wm_pv_have_api()) return;
+    if (!s_enabled || !s_preview || s_half_mode) return;
+    if (s_load_state != WM_LOAD_OK || !s_asset) return;
+    if (iw < 64u || ih < 32u) return;
+
+    const uint32_t ori = (uint32_t)wm_orient_of();
+    const uint32_t op  = (uint32_t)s_opacity;
+    WmLayout lay;
+    if (!wm_layout_build((ori == 0u) ? iw : ih, (ori == 0u) ? ih : iw, ori, &lay)) return;
+
+    const uint32_t px_icon = lay.icon.tw * lay.icon.th;
+    const uint32_t px_text = (lay.has_text && s_tasset) ? (lay.text.tw * lay.text.th) : 0u;
+    const uint32_t total   = px_icon + px_text;
+    if (total == 0u) return;
+    uint32_t stride = total / WM_PV_SAMPLES;
+    if (stride == 0u) stride = 1u;
+
+    /* 1) 采样 -> 调色板 */
+    uint32_t ns = wm_pv_collect(&lay.icon, s_asset, s_asset_w, s_asset_h, ori, op,
+                                ix0, iy0, iw, surf_w, surf_h, 0u, stride);
+    if (px_text)
+        ns = wm_pv_collect(&lay.text, s_tasset, s_tasset_w, s_tasset_h, ori, op,
+                           ix0, iy0, iw, surf_w, surf_h, ns, stride);
+    s_pv_nb = wm_pv_kmeans(ns);
+    if (s_pv_nb == 0u) return;
+    for (uint32_t i = 0u; i < s_pv_nb; ++i)
+        s_pv_col[i] = (s_pv_cent[i * 4u + 0u] << 24) | (s_pv_cent[i * 4u + 1u] << 16) |
+                      (s_pv_cent[i * 4u + 2u] <<  8) |  s_pv_cent[i * 4u + 3u];
+
+    /* 2) 逐行采样 + 并段。段数顶到上限就整幅降一档分辨率重来（1x1 -> 2x2 -> 4x4 像素一块），
+     *    位置和尺寸不变，只是变粗一点；4x4 还超就只能截断，那种水印本来就看不清。 */
+    for (uint32_t scale = 1u; scale <= 4u; ++scale) {
+        s_pv_nrun = 0u;
+        wm_pv_emit(&lay.icon, s_asset, s_asset_w, s_asset_h, ori, op,
+                   ix0, iy0, iw, surf_w, surf_h, scale);
+        if (px_text)
+            wm_pv_emit(&lay.text, s_tasset, s_tasset_w, s_tasset_h, ori, op,
+                       ix0, iy0, iw, surf_w, surf_h, scale);
+        if (s_pv_nrun < WM_PV_MAX_RUNS) break;
+    }
+    if (s_pv_nrun == 0u) return;
+
+    /* 3) 按桶计数排序：同桶的段挨在一起，每帧每个桶一次批量绘制 */
+    for (uint32_t i = 0u; i < s_pv_nb; ++i) s_pv_cnt[i] = 0u;
+    for (uint32_t i = 0u; i < s_pv_nrun; ++i) s_pv_cnt[s_pv_runb[i]]++;
+    uint32_t off = 0u;
+    for (uint32_t i = 0u; i < s_pv_nb; ++i) {
+        s_pv_first[i] = (uint16_t)off;
+        s_pv_fill[i]  = off;
+        off += s_pv_cnt[i];
+    }
+    for (uint32_t i = 0u; i < s_pv_nrun; ++i) {
+        const uint32_t b = s_pv_runb[i];
+        const uint32_t d = s_pv_fill[b]++;
+        s_pv_runs[d * 4u + 0u] = s_pv_tmp[i * 4u + 0u];
+        s_pv_runs[d * 4u + 1u] = s_pv_tmp[i * 4u + 1u];
+        s_pv_runs[d * 4u + 2u] = s_pv_tmp[i * 4u + 2u];
+        s_pv_runs[d * 4u + 3u] = s_pv_tmp[i * 4u + 3u];
+    }
+
+    s_pv_ready = 1u;
+    s_pv_builds++;
+    if (s_api->log_str && s_pv_log_left) {
+        s_pv_log_left--;
+        char     b[112];
+        uint32_t p = 0u;
+        b[0] = '\0';
+        wm_str_app(b, &p, (uint32_t)sizeof(b), "[wm] pv n=");
+        wm_str_app_u32(b, &p, (uint32_t)sizeof(b), s_pv_builds);
+        wm_str_app(b, &p, (uint32_t)sizeof(b), " buckets=");
+        wm_str_app_u32(b, &p, (uint32_t)sizeof(b), s_pv_nb);
+        wm_str_app(b, &p, (uint32_t)sizeof(b), " runs=");
+        wm_str_app_u32(b, &p, (uint32_t)sizeof(b), s_pv_nrun);
+        wm_str_app(b, &p, (uint32_t)sizeof(b), " icon=");
+        wm_str_app_u32(b, &p, (uint32_t)sizeof(b), lay.icon.tw);
+        wm_str_app(b, &p, (uint32_t)sizeof(b), "x");
+        wm_str_app_u32(b, &p, (uint32_t)sizeof(b), lay.icon.th);
+        wm_str_app(b, &p, (uint32_t)sizeof(b), " img=");
+        wm_str_app_u32(b, &p, (uint32_t)sizeof(b), iw);
+        wm_str_app(b, &p, (uint32_t)sizeof(b), "x");
+        wm_str_app_u32(b, &p, (uint32_t)sizeof(b), ih);
+        wm_str_app(b, &p, (uint32_t)sizeof(b), "\n");
+        s_api->log_str(b);
+    }
+}
+
+static void wm_pv_draw(void) {
+    if (!s_pv_ready || !wm_pv_have_api()) return;
+    for (uint32_t b = 0u; b < s_pv_nb; ++b) {
+        uint32_t left = s_pv_cnt[b];
+        if (!left) continue;
+        const int16_t *r = &s_pv_runs[(uint32_t)s_pv_first[b] * 4u];
+        while (left) {
+            const uint32_t n = (left > WM_PV_MAX_RECT) ? WM_PV_MAX_RECT : left;
+            s_api->gfx_fill_rects(r, n, s_pv_col[b]);
+            r    += n * 4u;
+            left -= n;
+        }
+    }
+}
+
+static void wm_ui_set_preview(void *ctx, int32_t v) {
+    (void)ctx;
+    s_preview = v ? 1 : 0;
+    s_pv_key  = 0u;                                   /* 签名清零：下一次 HUD 回调强制重建 */
+    wm_half_hud_sync();
+}
+
 /* 半格取景 HUD：
  *   - 两侧（不参与拼合）盖半透明黑，中间是取景的半幅，两条白线标出边界；
  *   - 左边写步骤：1 | 2 两个格子，该拍第 1 张亮第 1 格，拍完第 1 张两格都亮；
@@ -2619,12 +2984,16 @@ static void half_dim_rect(int32_t x0, int32_t y0, int32_t w, int32_t h) {
 static void wm_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     (void)ctx;
     if (!s_api || !s_api->gfx_fill_rrect) return;
-    if (s_deinit || !s_half_mode) return;
+    if (s_deinit) return;
+    const int want_half = s_half_mode ? 1 : 0;
+    const int want_pv   = (s_enabled && s_preview && !s_half_mode) ? 1 : 0;   /* 半格成片不出水印，预览也不画 */
+    if (!want_half && !want_pv) return;
 
     /* 诊断：半格开着时这一路每帧都会被调进来，统计每秒调用次数与各类提前返回次数。
      * 对焦时若 n 突然翻倍 -> 同一帧被画了两次（蒙版叠两层 alpha，看起来就是闪）；
-     * 若 gate/blk 涨 -> 是判据把人挡掉了。最多打 24 行，别刷爆 4KB 环形日志。 */
-    if (s_api->tick_ms) {
+     * 若 gate/blk 涨 -> 是判据把人挡掉了。最多打 24 行，别刷爆 4KB 环形日志。
+     * 只在半格开着时统计：水印预览也走这一路，别把半格的诊断额度吃光。 */
+    if (want_half && s_api->tick_ms) {
         uint32_t now = s_api->tick_ms();
         if (s_hud_stat_ms == 0u) {
             s_hud_stat_ms = now;
@@ -2654,10 +3023,10 @@ static void wm_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
             s_hud_dupe = 0u; s_hud_min_gap = 999u;
         }
     }
-    s_hud_calls++;
+    if (want_half) s_hud_calls++;
 
     /* 同一帧被调两遍的证据：两次调用间隔 < 6ms（取景一帧 16.6ms，正常不会这么密） */
-    if (s_api->tick_ms) {
+    if (want_half && s_api->tick_ms) {
         uint32_t nw = s_api->tick_ms();
         if (s_hud_last_ms != 0u) {
             uint32_t gap = (uint32_t)(nw - s_hud_last_ms);
@@ -2668,8 +3037,8 @@ static void wm_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     }
 
     /* 视口 / 画幅一变，蒙版的矩形就跟着变；对焦时若这两组数在抖，看起来就是"蒙版闪"。 */
-    if ((uint32_t)surf_w != s_hud_vp_w || (uint32_t)surf_h != s_hud_vp_h ||
-        s_half_last_w != s_hud_img_w || s_half_last_h != s_hud_img_h) {
+    if (want_half && ((uint32_t)surf_w != s_hud_vp_w || (uint32_t)surf_h != s_hud_vp_h ||
+        s_half_last_w != s_hud_img_w || s_half_last_h != s_hud_img_h)) {
         s_hud_vp_w  = (uint32_t)surf_w;
         s_hud_vp_h  = (uint32_t)surf_h;
         s_hud_img_w = s_half_last_w;
@@ -2766,6 +3135,18 @@ static void wm_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     }
     if (iw < 64 || ih < 32) return;
 
+    /* 水印取景预览：版式签名变了才重建，平时每帧只是按桶重放 */
+    if (want_pv) {
+        const uint32_t key = wm_pv_sig((uint32_t)iw, (uint32_t)ih);
+        if (key != s_pv_key) {
+            s_pv_key = key;
+            wm_pv_build(surf_w, surf_h, ix0, iy0, (uint32_t)iw, (uint32_t)ih);
+        }
+        wm_pv_draw();
+    }
+
+    if (!want_half) return;
+
     int32_t lw = iw / 300;
     if (lw < 2) lw = 2;
     if (lw > 6) lw = 6;
@@ -2836,7 +3217,9 @@ static void wm_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
 
 static void wm_half_hud_sync(void) {
     if (!s_api || !s_api->ui_set_hud_visible || s_half_hud < 0) return;
-    (void)s_api->ui_set_hud_visible(s_half_hud, s_half_mode ? 1 : 0);
+    /* 半格蒙版要画；水印开着且取了景预览也要画（预览走同一个 HUD 回调） */
+    const int vis = (s_half_mode || (s_enabled && s_preview)) ? 1 : 0;
+    (void)s_api->ui_set_hud_visible(s_half_hud, vis);
 }
 
 static void wm_ui_set_half_mode(void *ctx, int32_t v) {
@@ -3068,6 +3451,12 @@ static int wm_on_register(const S5PluginCtx *ctx) {
         .enum_count = 2u, .enum_labels = k_orient_lbl,
         .ctx = (void *)&s_orient, .get_val = wm_ui_get_orient, .set_val = wm_ui_set_orient,
     };
+    static const S5UiItemSpec it_pv = {
+        .plugin_fourcc = FOURCC_WM, .item_id = 10u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_PERSIST,
+        .label = "取景预览",
+        .ctx = (void *)&s_preview, .get_val = wm_ui_get_i32, .set_val = wm_ui_set_preview,
+    };
     static const S5UiItemSpec it_bot = {
         .plugin_fourcc = FOURCC_WM, .item_id = 42u, .kind = S5_UI_INT,
         .flags = S5_UI_FLAG_PERSIST,
@@ -3123,6 +3512,7 @@ static int wm_on_register(const S5PluginCtx *ctx) {
     if (s_api->ui_register_item(tab, &it_slot) < 0) goto fail;
     if (s_api->ui_register_item(tab, &it_pos)  < 0) goto fail;
     if (s_api->ui_register_item(tab, &it_ori)  < 0) goto fail;
+    if (s_api->ui_register_item(tab, &it_pv)   < 0) goto fail;
     if (s_api->ui_register_item(tab, &it_bot)  < 0) goto fail;
     if (s_api->ui_register_item(tab, &it_op)   < 0) goto fail;
     /* One hidden width row per icon (item_id 20..27); only the selected icon's row shows.
@@ -3268,7 +3658,7 @@ static int wm_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc   = FOURCC_WM,
             .action_id       = 2u,
             .long_press_ms   = 0u,
-            .label           = "直出水印 画面方向",
+            .label           = "直出水印 横竖关切换",
             .default_key_id  = 0u,
             .default_hold_id = 0u,
             .scope_mask      = S5_KEY_SCOPE_LIVEVIEW,
@@ -3357,6 +3747,7 @@ static void wm_on_config_ready(const S5PluginCtx *ctx) {
         s_api->log_str(b);
     }
 
+    wm_half_hud_sync();      /* 水印开着且取了景预览，HUD 就要亮起来 */
     if (!s_enabled) return;
     if (s_load_state != WM_LOAD_OK) wm_kick_load();
 }

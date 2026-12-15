@@ -228,9 +228,13 @@ static int32_t          s_badge_pos   = BADGE_POS_TL; /* 屏幕提示位置: BAD
 
 static S5UiHandle       s_hud_h       = S5_UI_INVALID_HANDLE;
 static S5KeyHandle      s_key_h       = S5_KEY_INVALID_HANDLE;
+static S5KeyHandle      s_key_modal_h = S5_KEY_INVALID_HANDLE; /* picker 打开期间的模态钩子（高优先级） */
 static S5KeyHandle      s_act_h       = S5_KEY_INVALID_HANDLE;
 static uint8_t          s_picker_open = 0u;
 static uint16_t         s_picker_scroll = 0u;
+static volatile uint8_t s_hud_redraw_pending = 0u; /* 重配置锁被占导致本帧没画，由 50ms 心跳补画 */
+static uint32_t         s_diag_note_cnt = 0u;      /* picker 状态诊断计数（上限 24 行） */
+static uint32_t         s_diag_key_cnt  = 0u;      /* 按键事件诊断计数（上限 40 行） */
 
 /* Runtime telemetry & shared Photo Pipeline SDK state (LV / SMP) */
 static uint8_t          s_lut_ready    = 0u;
@@ -685,9 +689,106 @@ static int lv_lut_should_enable(uint32_t style) {
            lut17_style_allows((uint8_t)style);
 }
 
+/* AVIO 取景 3D-LUT 状态诊断：开机复位有没有跑、Slot 1 指向谁、VA 类型/状态寄存器、
+ * 平面 setter 缓存、抑制位，以及表内容校验和。用来确认"开机暗部发黄"到底卡在哪一步。 */
+static uint32_t s_lv_diag_cnt = 0u;
+static void str_append_hex32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v);
+
+/* FNV-1a over the 9^3 hardware table: tells "表内容对不对" apart from "硬件有没有重新取表". */
+static uint32_t lut17_beef_checksum(void) {
+    if (!s_lv.beef_addr) return 0u;
+    const volatile uint16_t *p = (const volatile uint16_t *)(uintptr_t)s_lv.beef_addr;
+    uint32_t ck = 0x811C9DC5u;
+    for (uint32_t i = 0u; i < (S5_LV_BEEF9_BYTES / 2u); ++i)
+        ck = (ck ^ (uint32_t)p[i]) * 16777619u;
+    return ck;
+}
+
+static void lut17_lv_diag(const char *tag) {
+    if (s_lv_diag_cnt >= 32u || !s_api || !s_api->log_str) return;
+    s_lv_diag_cnt++;
+    const volatile uint32_t *sp = (const volatile uint32_t *)(uintptr_t)S5_VA_LV_SLOT_PTRS;
+    const volatile uint8_t  *pc = (const volatile uint8_t  *)(uintptr_t)0x08AA0C90u;
+    uint32_t s1     = sp ? sp[1] : 0u;
+    uint32_t v_lcd  = *(const volatile uint32_t *)(uintptr_t)S5_VA_LV_LCD_VA_TYPE;
+    uint32_t v_hdmi = *(const volatile uint32_t *)(uintptr_t)S5_VA_LV_HDMI_VA_TYPE;
+    uint32_t st_lcd = *(const volatile uint32_t *)(uintptr_t)0x08BDC330u;
+    uint32_t st_hdm = *(const volatile uint32_t *)(uintptr_t)0x08BDC334u;
+    uint32_t pc_l   = (uint32_t)pc[0x24] | ((uint32_t)pc[0x25] << 8) | ((uint32_t)pc[0x26] << 16);
+    uint32_t pc_h   = (uint32_t)pc[0x27] | ((uint32_t)pc[0x28] << 8) | ((uint32_t)pc[0x29] << 16);
+    uint32_t dm     = *(const volatile uint8_t *)(uintptr_t)S5_VA_LV_DISP_MODE;
+    uint32_t sup    = *(const volatile uint8_t *)(uintptr_t)S5_VA_LV_SUPPRESS;
+    char line[224];
+    uint32_t p = 0u;
+    line[0] = '\0';
+    str_append(line, &p, sizeof(line), "[lut17] lv ");
+    str_append(line, &p, sizeof(line), tag);
+    str_append(line, &p, sizeof(line), " bs=");
+    str_append_u32(line, &p, sizeof(line), (uint32_t)s_lv.boot_sync);
+    str_append(line, &p, sizeof(line), " dm=");
+    str_append_u32(line, &p, sizeof(line), dm);
+    str_append(line, &p, sizeof(line), " ap=");
+    str_append_u32(line, &p, sizeof(line), (uint32_t)s_lv.applied);
+    str_append(line, &p, sizeof(line), " pd=");
+    str_append_u32(line, &p, sizeof(line), (uint32_t)s_lv.pending_dirty);
+    str_append(line, &p, sizeof(line), " po=");
+    str_append_u32(line, &p, sizeof(line), (uint32_t)s_lv.plane_off_hits);
+    str_append(line, &p, sizeof(line), " s1=0x");
+    str_append_hex32(line, &p, sizeof(line), s1);
+    str_append(line, &p, sizeof(line), " beef=0x");
+    str_append_hex32(line, &p, sizeof(line), s_lv.beef_addr);
+    str_append(line, &p, sizeof(line), " vl=0x");
+    str_append_hex32(line, &p, sizeof(line), v_lcd);
+    str_append(line, &p, sizeof(line), " vh=0x");
+    str_append_hex32(line, &p, sizeof(line), v_hdmi);
+    str_append(line, &p, sizeof(line), " st=0x");
+    str_append_hex32(line, &p, sizeof(line), (st_lcd & 0xFFFFu) | ((st_hdm & 0xFFFFu) << 16));
+    str_append(line, &p, sizeof(line), " pc=0x");
+    str_append_hex32(line, &p, sizeof(line), (pc_l & 0xFFFFFFu) | ((pc_h & 0xFFu) << 24));
+    str_append(line, &p, sizeof(line), " sup=");
+    str_append_u32(line, &p, sizeof(line), sup);
+    str_append(line, &p, sizeof(line), " ck=0x");
+    str_append_hex32(line, &p, sizeof(line), lut17_beef_checksum());
+    str_append(line, &p, sizeof(line), "\n");
+    s_api->log_str(line);
+}
+
+/* 开机后取景 3D-LUT 复检：相机自己的显示初始化有时会在我们绑好 Slot 1 之后把平面 3D-LUT
+ * 重新配置掉——表现就是开机取景暗部发黄、拍一张（回放把平面关一次再开）才恢复。
+ * 这里在开机后按 250ms→4s 递增间隔无条件重新绑表 + 真关再开 5 次，并把当时的状态打进日志，
+ * 用来看清"被覆盖"到底发生在哪一步。 */
+#define LUT17_LV_RECHECK_MAX 5u
+static uint32_t s_lv_recheck_left = 0u;
+static uint32_t s_lv_recheck_ms   = 0u;
+static uint32_t s_lv_recheck_gap  = 250u;
+static uint32_t s_lv_recheck_hits = 0u;
+
+static void lut17_lv_recheck_arm(void) {
+    s_lv_recheck_left = LUT17_LV_RECHECK_MAX;
+    s_lv_recheck_ms   = 0u;
+    s_lv_recheck_gap  = 250u;
+}
+
+static void lut17_lv_recheck(void) {
+    if (!s_enabled || !s_lut_ready || !s_beef_ready) return;
+    if (s5_lv_read_disp_mode(&s_lv) == 2u) return;      /* 回放中不动 */
+    if (s5_lv_read_suppress(&s_lv) != 0u) return;
+    if (!lv_lut_should_enable(s5_lv_read_photo_style(&s_lv))) return;
+    s5_lv_lut_mark_force_dirty(&s_lv);
+    s5_lv_call_plane_set(&s_lv, 0u, 1u);                /* 真关：逼硬件下次打开时重取 Slot 1 */
+    s5_lv_lut_bind_slot1(&s_lv);
+    s5_lv_call_fw_apply(&s_lv, 1u, 1u, 1u);             /* 再开 */
+    s_lv_recheck_hits++;
+    lut17_lv_diag("recheck");
+}
+
 static void sync_liveview_isp(void) {
     uint32_t style = s5_lv_read_photo_style(&s_lv);
-    s5_lv_lut_sync(&s_lv, lv_lut_should_enable(style));
+    int want = lv_lut_should_enable(style);
+    uint8_t was_new = (s_lv.pending_dirty || s_lv.boot_sync) ? 1u : 0u;
+    s5_lv_lut_sync(&s_lv, want);
+    if (was_new != 0u || s_lv_diag_cnt < 3u)
+        lut17_lv_diag(want ? "sync-on" : "sync-off");
 }
 
 /* ============================================================================
@@ -4252,6 +4353,7 @@ static void lut17_on_deinit(s5_deinit_reason_t reason) {
         s_hb_timer    = S5_SCHED_INVALID_HANDLE;
         s_act_h       = S5_KEY_INVALID_HANDLE;
         s_key_h       = S5_KEY_INVALID_HANDLE;
+        s_key_modal_h = S5_KEY_INVALID_HANDLE;
         s_photo_h     = S5_PHOTO_INVALID_HANDLE;
         s_lut_ready   = 0u;
         s_lut_is_mono = 0u;
@@ -4278,6 +4380,13 @@ static void lut17_on_deinit(s5_deinit_reason_t reason) {
         s_api->key_unregister) {
         (void)s_api->key_unregister(s_key_h);
         s_key_h = S5_KEY_INVALID_HANDLE;
+    }
+
+    if (s_key_modal_h != S5_KEY_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_unregister) + sizeof(s_api->key_unregister)) &&
+        s_api->key_unregister) {
+        (void)s_api->key_unregister(s_key_modal_h);
+        s_key_modal_h = S5_KEY_INVALID_HANDLE;
     }
 
     /* 1. Detach from Core Photo Pipeline Service (drains any in-flight CDU pass under Core lock) */
@@ -4334,8 +4443,11 @@ static int lut17_lv_style_gate(uint32_t style) {
 static void lut17_lv_lut_apply_hook(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
     uint32_t style = s5_lv_read_photo_style(&s_lv);
     int suppress_pb = (s_enabled && s_lut_ready && s_strength > 0);
+    uint8_t was_new = (s_lv.pending_dirty || s_lv.boot_sync) ? 1u : 0u;
     s5_lv_lut_on_apply(&s_lv, slot, lcd_en, hdmi_en,
                        lv_lut_should_enable(style), suppress_pb, s_next_lv_apply);
+    if (was_new != 0u || s_lv_diag_cnt < 6u)
+        lut17_lv_diag("apply");
 }
 
 /* ============================================================================
@@ -4511,6 +4623,17 @@ static void lut17_diag_kv(char *b, uint32_t *p, uint32_t cap, const char *k, uin
     str_append_u32(b, p, cap, v);
 }
 
+/* 上游新版删掉了十六进制追加助手，本地诊断日志仍要用，补一个等价实现 */
+static void str_append_hex32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
+    static const char hx[] = "0123456789ABCDEF";
+    for (int i = 7; i >= 0; --i) {
+        char c[2];
+        c[0] = hx[(v >> ((uint32_t)i * 4u)) & 0xFu];
+        c[1] = '\0';
+        str_append(dst, pos, cap, c);
+    }
+}
+
 static void lut17_boot_log(const char *tag) {
     if (!s_api || !s_api->log_str || !s5_api_log_enabled(s_api)) return;
     char b[120];
@@ -4527,9 +4650,43 @@ static void lut17_boot_log(const char *tag) {
     s_api->log_str(b);
 }
 
+/* 诊断：picker 状态变化与按键事件。调试日志关闭时不写；两类计数各有上限，避免刷爆环形日志。
+ * 目的：下次上机若仍"选几次就跳出"，日志能直接指出是哪一个出口收起的。 */
+static void lut17_diag_emit(const char *tag, uint32_t a, uint32_t b) {
+    if (!s_api || !s_api->log_str || !s5_api_log_enabled(s_api)) return;
+    char buf[120];
+    uint32_t p = 0u;
+    str_append(buf, &p, sizeof(buf), "[lut17] ");
+    str_append(buf, &p, sizeof(buf), tag);
+    str_append(buf, &p, sizeof(buf), " a=0x");
+    str_append_hex32(buf, &p, sizeof(buf), a);
+    str_append(buf, &p, sizeof(buf), " b=0x");
+    str_append_hex32(buf, &p, sizeof(buf), b);
+    str_append(buf, &p, sizeof(buf), "\n");
+    s_api->log_str(buf);
+}
+
+static void lut17_diag_note(const char *tag, uint32_t a, uint32_t b) {
+    if (s_diag_note_cnt >= 24u) return;
+    s_diag_note_cnt++;
+    lut17_diag_emit(tag, a, b);
+}
+
+static void lut17_diag_key(const char *tag, uint32_t a, uint32_t b) {
+    if (s_diag_key_cnt >= 40u) return;
+    s_diag_key_cnt++;
+    lut17_diag_emit(tag, a, b);
+}
+
 /* Safe s5_sched periodic timer (50 ms): executes deferred SD LUT rescan outside OSD render priority */
 static void lut17_timer_cb(void *ctx, uint32_t now_ms) {
     (void)ctx;
+    /* picker 因重配置锁（切换 LUT / 扫盘）没画出来：补一次重绘，
+     * 否则界面会"消失"在屏幕上，看起来就像自己跳出了选择界面。 */
+    if (s_hud_redraw_pending && !s_unloading) {
+        s_hud_redraw_pending = 0u;
+        lut17_invalidate_hud();
+    }
     /* 开机兜底：目录重建 / 当前 LUT 恢复如果开机时没跑成（SD 尚未就绪、延迟任务没被泵、
      * 重配置锁被占），这里按 400ms 间隔有上限地重试，跑成即停，不拖慢日常开机。 */
     if (s_boot_retry_left && !s_unloading) {
@@ -4544,6 +4701,7 @@ static void lut17_timer_cb(void *ctx, uint32_t now_ms) {
                  * 以前就是这样误判成"没事可做"，把后面的重试全停了。 */
                 s_boot_retry_left = 0u;
                 lut17_boot_log("boot-ok");
+                lut17_lv_recheck_arm();
             } else {
                 s_boot_retry_left--;
                 if (lut17_reconfig_enter()) {
@@ -4559,6 +4717,15 @@ static void lut17_timer_cb(void *ctx, uint32_t now_ms) {
                     lut17_boot_log("retry-lock");
                 }
             }
+        }
+    }
+    if (s_lv_recheck_left && !s_unloading) {
+        uint32_t hw = now_ms ? now_ms : *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+        if (hw != 0u && (uint32_t)(hw - s_lv_recheck_ms) >= s_lv_recheck_gap) {
+            s_lv_recheck_ms = hw;
+            s_lv_recheck_left--;
+            if (s_lv_recheck_gap < 4000u) s_lv_recheck_gap *= 2u;
+            lut17_lv_recheck();
         }
     }
     if (s_kv_flush_pending && !s_unloading) {
@@ -4838,8 +5005,10 @@ static void set_picker_key(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v > PICKER_KEY_OFF) v = PICKER_KEY_OFF;
     s_picker_key = v;
-    if (s_picker_key == PICKER_KEY_OFF)
+    if (s_picker_key == PICKER_KEY_OFF) {
+        if (s_picker_open) lut17_diag_note("close", 11u, 0u);
         s_picker_open = 0u;
+    }
 
     uint32_t kid = 0u;
     if (s_picker_key == PICKER_KEY_AF_MODE)      kid = S5_KEY_ID_AF_MODE;
@@ -5113,8 +5282,13 @@ static void lut17_hud_render_badge(int32_t surf_w, int32_t surf_h) {
     int32_t tw = s_api->gfx_measure_text(1u, badge);
     if (tw > max_tw) tw = max_tw;
 
-    int32_t pill_h = 34;
-    int32_t pill_w = 28 + tw + 12;
+    /* 胶囊版式：左右留白对称、圆点与文字整体居中，文字按 FDL 实测字高垂直居中 */
+    const int32_t pill_h    = 34;
+    const int32_t badge_ink = 23;      /* style 1 = 24px，FDL 实测字高 = 字号 - 1 */
+    const int32_t dot_w     = 8;
+    const int32_t dot_gap   = 8;
+    const int32_t pad_x     = 14;
+    int32_t pill_w = pad_x + dot_w + dot_gap + tw + pad_x;
     int32_t px, py;
     switch (s_badge_pos) {
     case BADGE_POS_TR:                     /* 右上：状态行下方，右对齐 */
@@ -5138,156 +5312,172 @@ static void lut17_hud_render_badge(int32_t surf_w, int32_t surf_h) {
     if (px < 12) px = 12;
     if (py < 12) py = 12;
 
+    int32_t dot_x  = px + pad_x;
+    int32_t text_x = dot_x + dot_w + dot_gap;
+    int32_t text_y = py + (pill_h - badge_ink) / 2;   /* 文字在胶囊里垂直居中 */
+
     s_api->gfx_fill_rrect(px - 1, py - 1, pill_w + 2, pill_h + 2, 18, 0xFFFFFF30u);
     s_api->gfx_fill_rrect(px, py, pill_w, pill_h, 17, 0x0B0D12BAu);
-    s_api->gfx_fill_rrect(px + 12, py + 13, 8, 8, 4, paused ? 0xA2A8B2FFu : 0xF0AD14FFu);
-    lut17_draw_text_trunc(px + 28, py + 7, 1u, paused ? S5_UI_COL_MUTED : S5_UI_COL_WHITE,
+    s_api->gfx_fill_rrect(dot_x, py + (pill_h - dot_w) / 2, dot_w, dot_w, 4,
+                          paused ? 0xA2A8B2FFu : 0xF0AD14FFu);
+    lut17_draw_text_trunc(text_x, text_y, 1u, paused ? S5_UI_COL_MUTED : S5_UI_COL_WHITE,
                           max_tw, 0, badge);
 }
 
-static void lut17_draw_diamond(int32_t dcx, int32_t dcy, int32_t r, uint32_t rgba) {
-    for (int32_t dy = -r; dy <= r; ++dy) {
-        int32_t ady = (dy < 0) ? -dy : dy;
-        int32_t hw = r - ady;
-        s_api->gfx_fill_rrect(dcx - hw, dcy + dy, hw * 2 + 1, 1, 0, rgba);
+/* 箭头（"<" / ">"）：用 3px 方块堆两条 45° 斜臂，1px 细线在部分通路上会被缩到 0.43 倍宽。
+ * 几何：尖端在 cx -/+ r；上臂 (cx, cy-r) → 尖端，下臂 尖端 → (cx, cy+r)，两臂必须在尖端汇合。
+ * 旧实现把两臂端点都算到 cx 上，画出来是两条断开的斜线（左右箭头显示错误）。 */
+static void lut17_draw_chevron(int32_t cx, int32_t cy, int32_t r, int dir, uint32_t rgba) {
+    if (!s_api || !s_api->gfx_fill_rrect || r < 2)
+        return;
+    int32_t tip_x = cx + ((dir < 0) ? -r : r);
+    for (int32_t k = 0; k <= r; ++k) {
+        int32_t ux = cx + ((dir < 0) ? -k : k);        /* 上臂：(cx, cy-r) → 尖端 */
+        int32_t uy = cy - r + k;
+        int32_t lx = tip_x + ((dir < 0) ? k : -k);     /* 下臂：尖端 → (cx, cy+r) */
+        int32_t ly = cy + k;
+        s_api->gfx_fill_rrect(ux - 1, uy - 1, 3, 3, 0, rgba);
+        s_api->gfx_fill_rrect(lx - 1, ly - 1, 3, 3, 0, rgba);
     }
 }
 
+/* 上下箭头（▲ / ▼）：与左右箭头同一套 3px 方块堆臂，尖端在 cy -/+ r，两臂在尖端汇合 */
+static void lut17_draw_chevron_v(int32_t cx, int32_t cy, int32_t r, int dir, uint32_t rgba) {
+    if (!s_api || !s_api->gfx_fill_rrect || r < 2)
+        return;
+    for (int32_t k = 0; k <= r; ++k) {
+        int32_t lx = cx - r + k;                        /* 左臂：(cx-r, cy) → 尖端 */
+        int32_t ly = cy + ((dir < 0) ? -k : k);
+        int32_t rx = cx + r - k;                        /* 右臂：(cx+r, cy) → 尖端 */
+        s_api->gfx_fill_rrect(lx - 1, ly - 1, 3, 3, 0, rgba);
+        s_api->gfx_fill_rrect(rx - 1, ly - 1, 3, 3, 0, rgba);
+    }
+}
+
+/* 字号：与核心 sdk/src/s5_ui_render.c 的 S5_FDL_SIZE_* 保持一致（FDL 实测字高 = 字号 - 1） */
+#define PICKER_STYLE_NAME  2u     /* 40px：LUT 名（核心新增的大号字） */
+#define PICKER_PX_NAME     40
+#define PICKER_STYLE_ROW   0u     /* 32px：强度标签 / 百分比 */
+#define PICKER_PX_ROW      32
+#define PICKER_STYLE_META  1u     /* 24px：序号小字 */
+#define PICKER_PX_META     24
+
+/* 快捷 LUT 选择器（新版式）：
+ *   - 单个半透明深色框 + 琥珀描边，整体水平居中，不压住取景画面
+ *   - 第 1 行：当前 LUT 名（大号字，水平 + 垂直都居中），两端 ▲ ▼ 提示"上下切换"
+ *   - 第 2 行：序号 / 网格点数（小字居中；校验失败时提示）
+ *   - 第 3 行：强度指示条（左右键调节），两端带 ◀ ▶ 提示
+ * 交互：上下（或拨盘）切换 LUT，左右调强度，半按快门收起。 */
 static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
-    int32_t cw = (surf_w >= 440) ? 376 : (surf_w - 32);
-    int32_t ch = 432;
-    int32_t cx = 24;
-    int32_t cy = (surf_h >= 520) ? 76 : ((surf_h - ch) / 2);
-    if (cy < 8) cy = 8;
+    if (!s_api || !s_api->gfx_fill_rrect || !s_api->gfx_draw_text || !s_api->gfx_measure_text)
+        return;
+    if (surf_w < 240 || surf_h < 200)
+        return;
 
-    /* 1. Smoked dark-glass card + frosted 1px border (pure SRC_OVER blend) */
-    s_api->gfx_fill_rrect(cx - 1, cy - 1, cw + 2, ch + 2, 15, 0xFFFFFF32u);
-    s_api->gfx_fill_rrect(cx, cy, cw, ch, 14, 0x0B0D12D4u);
-
-    /* 2. Header bar with Lumix Amber accent, "LUT ◆ <STYLE>" & active slot counter */
     uint32_t sel = lut17_active_picker_row();
-    lut17_sync_picker_scroll(sel);
-    uint8_t ft = lut17_picker_filter();
-    int sel_found = 0;
-    uint32_t vsel = lut17_row_to_vis(sel, ft, &sel_found);
+    uint8_t  ft  = lut17_picker_filter();
+    int      sel_found = 0;
+    uint32_t vsel  = lut17_row_to_vis(sel, ft, &sel_found);
     uint32_t vtotal = lut17_vis_count(ft);
 
-    char cnt[20];
-    uint32_t cpos = 0u;
-    uint8_t cnt_col = S5_UI_COL_MUTED;
-    if (s_sd_err != 0u) {
-        str_copy(cnt, "校验失败", sizeof(cnt));
-        cnt_col = S5_UI_COL_AMBER;
-    } else if (sel == 0u) {
-        str_copy(cnt, "直通", sizeof(cnt));
-    } else {
-        /* Position within the filtered list; "-" when the active LUT is filtered out */
-        if (sel_found)
-            str_append_u32(cnt, &cpos, sizeof(cnt), vsel);
-        else
-            str_append(cnt, &cpos, sizeof(cnt), "-");
-        str_append(cnt, &cpos, sizeof(cnt), "/");
-        str_append_u32(cnt, &cpos, sizeof(cnt), vtotal - 1u);
-        cnt_col = S5_UI_COL_AMBER;
-    }
+    const char *name = (sel == 0u || !s_catalog)
+        ? "关闭 (直通)"
+        : (s_catalog[sel - 1u].title[0] ? s_catalog[sel - 1u].title : s_catalog[sel - 1u].fname);
 
-    s_api->gfx_fill_rrect(cx + 18, cy + 18, 4, 24, 2, 0xF0AD14FFu);
-    int32_t cnt_w = s_api->gfx_measure_text(1u, cnt);
-    if (cnt_w > 118) cnt_w = 118;
-    int32_t hdr_right = cx + cw - 20 - cnt_w - 12;
-    int32_t lut_w = s_api->gfx_measure_text(0u, "LUT");
-    lut17_draw_text_trunc(cx + 32, cy + 16, 0u, S5_UI_COL_WHITE, hdr_right - (cx + 32), 0, "LUT");
-    if (ft != LUT_STYLE_NONE) {
-        /* Compensate trailing advance on "LUT" (~5px) vs leading bearing on tag (~2px) for true visual centering */
-        int32_t dcx = cx + 32 + lut_w + 12;
-        int32_t tag_x = dcx + 15;
-        if (tag_x + 24 <= hdr_right) {
-            lut17_draw_diamond(dcx, cy + 31, 5, 0xF0AD14FFu);
-            lut17_draw_text_trunc(tag_x, cy + 16, 0u, S5_UI_COL_WHITE, hdr_right - tag_x, 0,
-                                  (ft <= LUT_STYLE_MAX) ? LUT_STYLE_TAGS[ft] : "--");
+    /* ---- 版式：三行文字 + 上下留白，框高由内容算出，保证每行都精确居中 ---- */
+    const int32_t pad_top = 12, gap12 = 6, gap23 = 12, pad_bot = 14;
+    const int32_t name_ink = PICKER_PX_NAME - 1;
+    const int32_t meta_ink = PICKER_PX_META - 1;
+    const int32_t row_ink  = PICKER_PX_ROW  - 1;
+
+    int32_t bar_w = surf_w - 96;
+    if (bar_w > 640) bar_w = 640;
+    if (bar_w < 300) bar_w = 300;
+    int32_t bar_h = pad_top + name_ink + gap12 + meta_ink + gap23 + row_ink + pad_bot;
+    int32_t bx = (surf_w - bar_w) / 2;
+    int32_t by = 60;                       /* 让开顶部状态行 */
+    if (by + bar_h + 16 > surf_h)
+        by = 8;
+
+    /* 纯 50% 黑底，不描边：原来先铺了一层不透明琥珀底板再盖深色，
+     * 结果整块都被染黄、而且完全不透明。现在直接半透明压在取景画面上。 */
+    s_api->gfx_fill_rrect(bx, by, bar_w, bar_h, 12, 0x00000080u);
+
+    /* ---- 第 1 行：LUT 名（大号字，水平 + 垂直居中）+ 两端 ▲ ▼ ---- */
+    int32_t name_y = by + pad_top;
+    lut17_draw_chevron_v(bx + 32, name_y + name_ink / 2, 10, -1, 0xF4F6F9FFu);
+    lut17_draw_chevron_v(bx + bar_w - 32, name_y + name_ink / 2, 10, +1, 0xF4F6F9FFu);
+
+    int32_t name_max = bar_w - 128;
+    if (name_max < 80) name_max = 80;
+    int32_t full_w = s_api->gfx_measure_text(PICKER_STYLE_NAME, name);
+    int32_t blk_w  = (full_w <= name_max) ? full_w : name_max;   /* 截断时按块宽居中，不再左对齐 */
+    lut17_draw_text_trunc(bx + (bar_w - blk_w) / 2, name_y, PICKER_STYLE_NAME,
+                          S5_UI_COL_WHITE, name_max, 0, name);
+
+    /* ---- 第 2 行：序号 / 网格点数（小字居中；校验失败时提示） ---- */
+    char meta[40];
+    uint32_t mp = 0u;
+    uint8_t meta_col = S5_UI_COL_MUTED;
+    if (s_sd_err != 0u) {
+        str_copy(meta, "校验失败", sizeof(meta));
+        meta_col = S5_UI_COL_AMBER;
+    } else {
+        str_append(meta, &mp, sizeof(meta), "LUT ");
+        if (sel_found) str_append_u32(meta, &mp, sizeof(meta), vsel);
+        else           str_append(meta, &mp, sizeof(meta), "-");
+        str_append(meta, &mp, sizeof(meta), "/");
+        str_append_u32(meta, &mp, sizeof(meta), (vtotal > 0u) ? (vtotal - 1u) : 0u);
+        if (sel > 0u && s_catalog) {
+            str_append(meta, &mp, sizeof(meta), (s_catalog[sel - 1u].grid == 33u) ? "  33" : "  17");
         }
     }
-    lut17_draw_text_trunc(cx + cw - 138, cy + 20, 1u, cnt_col, 118, 1, cnt);
-    s_api->gfx_fill_rrect(cx + 16, cy + 54, cw - 32, 1, 0, 0xFFFFFF24u);
+    int32_t meta_y = name_y + name_ink + gap12;
+    int32_t meta_w = s_api->gfx_measure_text(PICKER_STYLE_META, meta);
+    if (meta_w > bar_w - 40) meta_w = bar_w - 40;
+    lut17_draw_text_trunc(bx + (bar_w - meta_w) / 2, meta_y, PICKER_STYLE_META, meta_col,
+                          bar_w - 40, 0, meta);
 
-    /* 3. Scrollable LUT catalog rows (6 visible rows) */
-    uint32_t total_rows = vtotal;
-    int32_t list_y = cy + 62;
-    int32_t row_h  = 48;
-
-    for (uint32_t v = 0u; v < PICKER_VIS_ROWS; ++v) {
-        uint32_t vi = (uint32_t)s_picker_scroll + v;
-        if (vi >= total_rows)
-            break;
-        uint32_t row = lut17_vis_to_row(vi, ft);
-        int32_t ry = list_y + (int32_t)v * row_h;
-        int is_sel = (row == sel);
-
-        const char *rlabel = (row == 0u || !s_catalog)
-            ? "关闭 (直通)"
-            : (s_catalog[row - 1u].title[0] ? s_catalog[row - 1u].title : s_catalog[row - 1u].fname);
-        const char *rtag = (row == 0u || !s_catalog)
-            ? "OFF"
-            : ((s_catalog[row - 1u].grid == 33u) ? "33" : "17");
-
-        if (is_sel)
-            s_api->gfx_fill_rrect(cx + 14, ry + 3, cw - 34, row_h - 6, 8, 0xF0AD14F0u);
-
-        uint8_t lcol = is_sel ? S5_UI_COL_DARK : ((row == 0u) ? S5_UI_COL_MUTED : S5_UI_COL_WHITE);
-        lut17_draw_text_trunc(cx + 26, ry + 12, 1u, lcol, cw - 122, 0, rlabel);
-
-        int32_t tag_w = 60;
-        int32_t tag_h = 28;
-        int32_t tag_x = cx + cw - 86;
-        int32_t tag_y = ry + 10;
-        s_api->gfx_fill_rrect(tag_x, tag_y, tag_w, tag_h, 6,
-                              is_sel ? 0x14161A2Eu : 0xFFFFFF18u);
-        int32_t tgw = s_api->gfx_measure_text(1u, rtag);
-        int32_t tgx = tag_x + ((tgw < tag_w) ? ((tag_w - tgw) / 2) : 2);
-        s_api->gfx_draw_text(tgx, ry + 12, 1u,
-                             is_sel ? S5_UI_COL_DARK : S5_UI_COL_MUTED, rtag);
-    }
-
-    if (total_rows > PICKER_VIS_ROWS) {
-        int32_t trk_x = cx + cw - 10;
-        int32_t trk_y = list_y + 4;
-        int32_t trk_h = (int32_t)PICKER_VIS_ROWS * row_h - 8;
-        s_api->gfx_fill_rrect(trk_x, trk_y, 3, trk_h, 1, 0xFFFFFF20u);
-        int32_t th = (trk_h * (int32_t)PICKER_VIS_ROWS) / (int32_t)total_rows;
-        if (th < 28) th = 28;
-        uint32_t max_sc = total_rows - PICKER_VIS_ROWS;
-        int32_t ty = trk_y + ((trk_h - th) * (int32_t)s_picker_scroll) / (int32_t)max_sc;
-        s_api->gfx_fill_rrect(trk_x, ty, 3, th, 1, 0xF0AD14CCu);
-    }
-
-    /* 4. Live Strength Bar (adjustable live via LEFT / RIGHT) */
-    s_api->gfx_fill_rrect(cx + 16, cy + 358, cw - 32, 1, 0, 0xFFFFFF24u);
-    lut17_draw_text_trunc(cx + 20, cy + 370, 1u, S5_UI_COL_MUTED, 100, 0, "强度");
-
+    /* ---- 第 3 行：强度（左右键调节），标签左、百分比右、指示条居中 ---- */
+    int32_t row_y = meta_y + meta_ink + gap23;
     int32_t pct = s_strength;
-    if (pct < 0) pct = 0;
+    if (pct < 0)   pct = 0;
     if (pct > 100) pct = 100;
+
     char pbuf[12];
     uint32_t ppos = 0u;
     str_append_u32(pbuf, &ppos, sizeof(pbuf), (uint32_t)pct);
     str_append(pbuf, &ppos, sizeof(pbuf), "%");
-    lut17_draw_text_trunc(cx + cw - 100, cy + 370, 1u,
-                          (sel > 0u) ? S5_UI_COL_AMBER : S5_UI_COL_MUTED, 80, 1, pbuf);
 
-    int32_t bar_x = cx + 20;
-    int32_t bar_y = cy + 402;
-    int32_t bar_w = cw - 40;
-    s_api->gfx_fill_rrect(bar_x, bar_y, bar_w, 6, 3, 0xFFFFFF28u);
-    int32_t fill_w = (bar_w * pct) / 100;
+    int32_t label_w = s_api->gfx_measure_text(PICKER_STYLE_ROW, "强度");
+    int32_t pct_w   = s_api->gfx_measure_text(PICKER_STYLE_ROW, pbuf);
+    const int32_t pad_x = 20;
+    lut17_draw_text_trunc(bx + pad_x, row_y, PICKER_STYLE_ROW, S5_UI_COL_MUTED, label_w + 8, 0, "强度");
+    lut17_draw_text_trunc(bx + bar_w - pad_x - pct_w, row_y, PICKER_STYLE_ROW,
+                          (sel > 0u) ? S5_UI_COL_AMBER : S5_UI_COL_MUTED, pct_w + 8, 0, pbuf);
+
+    int32_t ty  = row_y + row_ink / 2 - 5;              /* 指示条与本行文字垂直居中 */
+    int32_t tx0 = bx + pad_x + label_w + 34;            /* 左侧留给 ◀ */
+    int32_t tx1 = bx + bar_w - pad_x - pct_w - 34;      /* 右侧留给 ▶ */
+    if (tx1 - tx0 < 60) {
+        tx0 = bx + pad_x + label_w + 12;
+        tx1 = bx + bar_w - pad_x - pct_w - 12;
+    }
+    int32_t tw = tx1 - tx0;
+    if (tw < 24) tw = 24;
+    s_api->gfx_fill_rrect(tx0, ty, tw, 10, 5, 0xFFFFFF30u);
+    int32_t fill_w = (tw * pct) / 100;
     if (fill_w > 0) {
-        if (fill_w < 6) fill_w = 6;
-        s_api->gfx_fill_rrect(bar_x, bar_y, fill_w, 6, 3,
+        if (fill_w < 10) fill_w = 10;
+        s_api->gfx_fill_rrect(tx0, ty, fill_w, 10, 5,
                               (sel > 0u) ? 0xF0AD14FFu : 0xA2A8B299u);
     }
-    int32_t knob_x = bar_x + fill_w - 6;
-    if (knob_x < bar_x - 2) knob_x = bar_x - 2;
-    if (knob_x > bar_x + bar_w - 10) knob_x = bar_x + bar_w - 10;
-    s_api->gfx_fill_rrect(knob_x, bar_y - 3, 12, 12, 6, 0xF4F6F9FFu);
+    int32_t knob_x = tx0 + fill_w - 7;
+    if (knob_x < tx0 - 2)       knob_x = tx0 - 2;
+    if (knob_x > tx1 - 12)      knob_x = tx1 - 12;
+    s_api->gfx_fill_rrect(knob_x, ty - 4, 14, 18, 7, 0xF4F6F9FFu);
+    lut17_draw_chevron(tx0 - 18, ty + 5, 7, -1, 0xA2A8B2FFu);
+    lut17_draw_chevron(tx1 + 18, ty + 5, 7, +1, 0xA2A8B2FFu);
 }
 
 static int lut17_read_screen(S5ScreenState *st) {
@@ -5364,13 +5554,27 @@ static void lut17_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
         str_append(b, &p, sizeof(b), "\n");
         if (s_api->log_str && s5_api_log_enabled(s_api)) s_api->log_str(b);
     }
-    if (m) {
+    /* 只有硬门控才收起 picker：卸载中(bit0) / 触发键没绑定(bit2)。
+     * 未启用(bit3)、LUT 加载中(bit4)、关闭档(bit5) 在切换 LUT 时都会瞬时出现，
+     * 屏幕状态(bit1) 也会抖动——它们一律只影响"本帧画不画"，绝不能再把 picker 收掉。 */
+    if (m & (1u | 4u)) {
+        if (s_picker_open) lut17_diag_note("close-gate", m, 0u);
         s_picker_open = 0u;
         return;
     }
+    if (m & 2u)
+        return;             /* 不在取景屏：只是不画，picker 状态保持 */
+    if (!s_picker_open && m)
+        return;             /* 徽标：未启用 / 加载中 / 关闭档仍然不画 */
     /* Synchronize with heartbeat SD rescan so EGL never reads a partially-rebuilt s_catalog[] */
-    if (!lut17_reconfig_try_enter())
+    if (!lut17_reconfig_try_enter()) {
+        /* 切换 LUT / 扫盘占用重配置锁：本帧不画，交给 50ms 心跳补画，
+         * 否则 picker 会"消失"在屏幕上（看起来就像自己跳出了选择界面）。 */
+        s_hud_redraw_pending = 1u;
+        lut17_diag_note("skip-lock", m, (uint32_t)s_picker_open);
         return;
+    }
+    s_hud_redraw_pending = 0u;
     if (s_picker_open)
         lut17_hud_render_picker(surf_w, surf_h);
     else
@@ -5378,33 +5582,28 @@ static void lut17_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     lut17_reconfig_leave();
 }
 
-static int lut17_hud_on_key(void *ctx, uint32_t key) {
-    (void)ctx;
-    if (s_unloading || !lut17_has_active_picker()) {
-        s_picker_open = 0u;
-        return 0;
+/* 收起 picker 的唯一出口：原来散落在很多路径里（屏幕状态抖动、ui_key=0、任意其它按键…），
+ * 这正是"随机退出"的来源。现在只有半按/全按快门与触发键能走到这里。
+ * why = 收起原因编号，写进诊断日志，便于上机后直接定位是谁收的。 */
+static void lut17_picker_collapse(uint32_t why) {
+    if (!s_picker_open)
+        return;
+    s_picker_open = 0u;
+    lut17_diag_note("close", why, 0u);
+    if (s_api) {
+        if (s_api->ui_invalidate) s_api->ui_invalidate();
+        if (s_api->fw_commit_ui)  s_api->fw_commit_ui();
     }
-    if (!lut17_is_live_shooting()) {
-        s_picker_open = 0u;
-        return 0;
-    }
+}
 
-    if (!s_picker_open) {
-        if (lut17_is_trigger_key(key)) {
-            s_picker_open = 1u;
-            lut17_sync_picker_scroll(lut17_active_picker_row());
-            lut17_schedule_rescan_on_open();
-            return 1;
-        }
-        return 0;
-    }
-
-    /* Expanded picker state: handle navigation / live preview / strength / collapse */
-    /* Navigate in filtered (visible) index space; a filtered-out active LUT steps to the list edges */
+/* picker 导航：上/下（方向键、摇杆、前后拨盘）切换 LUT，左/右调强度。返回 1 = 已处理 */
+static int lut17_picker_nav(uint32_t key) {
     uint8_t ft = lut17_picker_filter();
     int cur_found = 0;
     uint32_t cur = lut17_row_to_vis(lut17_active_picker_row(), ft, &cur_found);
     uint32_t total = lut17_vis_count(ft);
+    if (total == 0u)
+        return 1;
 
     if (key == S5_UI_KEY_UP || key == S5_UI_KEY_DIAL_L) {
         uint32_t next = (!cur_found || cur == 0u) ? (total - 1u) : (cur - 1u);
@@ -5427,41 +5626,133 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
         lut17_persist_strength_kv();
         return 1;
     }
-    if (key == S5_UI_KEY_CENTER || key == S5_UI_KEY_SET || lut17_is_trigger_key(key)) {
-        s_picker_open = 0u;
-        return 1;
+    return 0;
+}
+
+/* 触发键按 key_id 判定（绑定到 ui_key=0 的键时 ui_key 判据会失效） */
+static int lut17_is_trigger_key_id(uint32_t key_id) {
+    if (key_id == 0u)
+        return 0;
+    if (s_act_h != S5_KEY_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_action_get_binding) + sizeof(s_api->key_action_get_binding)) &&
+        s_api->key_action_get_binding) {
+        S5KeyBindingInfo bi;
+        if (s_api->key_action_get_binding(s_act_h, &bi) == 0)
+            return (bi.key_id != 0u && bi.key_id == key_id) ? 1 : 0;
+    }
+    if (s_picker_key == PICKER_KEY_AF_MODE)
+        return (key_id == S5_KEY_ID_AF_MODE || key_id == S5_KEY_ID_FN3 || key_id == S5_KEY_ID_AF_MF) ? 1 : 0;
+    if (s_picker_key == PICKER_KEY_FN1_DEL) return (key_id == S5_KEY_ID_DELETE) ? 1 : 0;
+    if (s_picker_key == PICKER_KEY_FN2)     return (key_id == S5_KEY_ID_FN2) ? 1 : 0;
+    if (s_picker_key == PICKER_KEY_DISP)    return (key_id == S5_KEY_ID_DISP) ? 1 : 0;
+    return 0;
+}
+
+/* picker 打开期间的模态钩子（优先级 40，先于动作注册表）。
+ *   - 半按 / 全按快门：收起并透传，相机照常对焦/拍摄（唯一允许"退出"的按键）
+ *   - 触发键：收起（等价 toggle）
+ *   - 触屏：吃掉但不收起
+ *   - 方向键 / 摇杆 / 拨盘：先给 picker（切换 LUT、调强度），不再被快捷键抢走
+ *   - 其余按键（含 ui_key=0 的摇杆斜向、Fn 拨杆等）：吃掉但不收起 */
+static int lut17_on_modal_key(void *ctx, const S5KeyEvent *ev) {
+    (void)ctx;
+    if (s_unloading || !ev || !s_picker_open)
+        return S5_KEY_PASS;
+
+    lut17_diag_key("modal", ev->key_id, ev->ui_key);
+
+    uint32_t k = ev->ui_key;
+    if (k == 0u) {
+        /* 摇杆斜向在按键表里 ui_key=0，按上下处理，避免误判成"其它动作" */
+        if (ev->key_id == S5_KEY_ID_JOY_UL || ev->key_id == S5_KEY_ID_JOY_UR)      k = S5_UI_KEY_UP;
+        else if (ev->key_id == S5_KEY_ID_JOY_DL || ev->key_id == S5_KEY_ID_JOY_DR) k = S5_UI_KEY_DOWN;
+    }
+    int is_nav = (k == S5_UI_KEY_UP || k == S5_UI_KEY_DOWN || k == S5_UI_KEY_LEFT ||
+                  k == S5_UI_KEY_RIGHT || k == S5_UI_KEY_DIAL_L || k == S5_UI_KEY_DIAL_R);
+
+    /* 半按 / 全按快门：收起并透传。b0 触发位只在"主键不是导航键"时才认，
+     * 否则摇杆 / 拨盘事件里带到的快门位会被误判成快门，把 picker 收掉。 */
+    if (ev->key_id == S5_KEY_ID_SHUTTER_HALF || ev->key_id == S5_KEY_ID_SHUTTER_FULL ||
+        (!is_nav && (ev->b0_trig & (0x00000100u | 0x00000200u)) != 0u)) {
+        lut17_picker_collapse(1u);
+        return S5_KEY_PASS;
     }
 
-    /* Any other camera action (Half-Shutter S1, Full-Shutter S2, Q.Menu, Play, Delete, Disp, etc.):
-     * collapse immediately to the 1-line LUT badge and pass the key straight through to firmware! */
-    s_picker_open = 0u;
-    if (s_api) {
-        if (s_api->ui_invalidate) s_api->ui_invalidate();
-        if (s_api->fw_commit_ui)  s_api->fw_commit_ui();
+    if (lut17_is_trigger_key_id(ev->key_id) || lut17_is_trigger_key(ev->ui_key)) {
+        lut17_picker_collapse(2u);
+        return S5_KEY_CONSUME_ALL;
     }
-    return 0;
+
+    if (ev->touch_ev != 0u)
+        return S5_KEY_CONSUME_ALL;
+
+    if (lut17_picker_nav(k)) {
+        if (s_api && s_api->fw_commit_ui) s_api->fw_commit_ui();
+        return S5_KEY_CONSUME_ALL;
+    }
+    return S5_KEY_CONSUME_ALL;
+}
+
+/* HUD 自带按键回调（仅在没有按键钩子的旧核心里使用）：规则与模态钩子一致 */
+static int lut17_hud_on_key(void *ctx, uint32_t key) {
+    (void)ctx;
+    if (s_unloading) {
+        s_picker_open = 0u;
+        return 0;
+    }
+    if (!lut17_has_active_picker())
+        return 0;                           /* 查不到绑定：只是不响应，不再收起 picker */
+    if (!s_picker_open) {
+        if (!lut17_is_live_shooting())
+            return 0;                       /* 不再因屏幕状态收起 */
+        if (lut17_is_trigger_key(key)) {
+            s_picker_open = 1u;
+            lut17_diag_note("open", 3u, 0u);
+            lut17_sync_picker_scroll(lut17_active_picker_row());
+            lut17_schedule_rescan_on_open();
+            return 1;
+        }
+        return 0;
+    }
+
+    if (key == S5_UI_KEY_SHUTTER_HALF || key == S5_UI_KEY_SHUTTER_FULL) {
+        lut17_picker_collapse(3u);
+        return 0;                           /* 透传：相机照常对焦/拍摄 */
+    }
+    if (lut17_is_trigger_key(key)) {
+        lut17_picker_collapse(4u);
+        return 1;
+    }
+    if (lut17_picker_nav(key)) {
+        if (s_api && s_api->fw_commit_ui) s_api->fw_commit_ui();
+        return 1;
+    }
+    return 1;                               /* 其它按键（含触屏）：消费但不收起 */
 }
 
 static int lut17_on_picker_action(void *ctx, const S5KeyEvent *ev) {
     (void)ctx;
-    if (s_unloading || !ev || !lut17_is_live_shooting()) {
-        s_picker_open = 0u;
+    if (s_unloading || !ev)
         return S5_KEY_PASS;
-    }
+    if (!lut17_is_live_shooting())
+        return S5_KEY_PASS;                 /* 不在取景屏：不响应，也不再收起 picker */
     if (ev->ev_flags & S5_KEY_EV_PRESS) {
         /* If user rebound picker from Global Keymap after setting 关闭, ensure HUD & key hook are active */
         if (s_hud_h != S5_UI_INVALID_HANDLE && s_api && s_api->ui_set_hud_visible)
             (void)s_api->ui_set_hud_visible(s_hud_h, 1);
         if (s_key_h != S5_KEY_INVALID_HANDLE && s_api && s_api->key_set_active)
             (void)s_api->key_set_active(s_key_h, 1);
-        s_picker_open = s_picker_open ? 0u : 1u;
         if (s_picker_open) {
+            lut17_picker_collapse(7u);      /* 触发键 toggle：收起 */
+        } else {
+            s_picker_open = 1u;
+            lut17_diag_note("open", 7u, 0u);
             lut17_sync_picker_scroll(lut17_active_picker_row());
             lut17_schedule_rescan_on_open();
-        }
-        if (s_api) {
-            if (s_api->ui_invalidate) s_api->ui_invalidate();
-            if (s_api->fw_commit_ui)  s_api->fw_commit_ui();
+            if (s_api) {
+                if (s_api->ui_invalidate) s_api->ui_invalidate();
+                if (s_api->fw_commit_ui)  s_api->fw_commit_ui();
+            }
         }
         return S5_KEY_CONSUME;
     }
@@ -5483,6 +5774,37 @@ static int lut17_bound_to_delete(void) {
 
 static int lut17_on_phys_key(void *ctx, const S5KeyEvent *ev) {
     if (s_unloading || !ev) return S5_KEY_PASS;
+    /* picker 打开期间：与模态钩子同一套规则。旧实现会因 ui_key=0 / 伴生位 / "查不到绑定"
+     * 把 picker 误收起（"选几次就跳出"），这里彻底不再改写 s_picker_open，
+     * 只有半按 / 全按快门与触发键能收起。模态钩子(priority 40)正常时这里根本不会被调用，
+     * 留着是为了模态钩子没注册上时仍然行为正确。 */
+    if (s_picker_open) {
+        lut17_diag_key("oldhook", ev->key_id, ev->ui_key);
+        uint32_t k = ev->ui_key;
+        if (k == 0u) {
+            if (ev->key_id == S5_KEY_ID_JOY_UL || ev->key_id == S5_KEY_ID_JOY_UR)      k = S5_UI_KEY_UP;
+            else if (ev->key_id == S5_KEY_ID_JOY_DL || ev->key_id == S5_KEY_ID_JOY_DR) k = S5_UI_KEY_DOWN;
+        }
+        int is_nav = (k == S5_UI_KEY_UP || k == S5_UI_KEY_DOWN || k == S5_UI_KEY_LEFT ||
+                      k == S5_UI_KEY_RIGHT || k == S5_UI_KEY_DIAL_L || k == S5_UI_KEY_DIAL_R);
+        if (ev->key_id == S5_KEY_ID_SHUTTER_HALF || ev->key_id == S5_KEY_ID_SHUTTER_FULL ||
+            ev->ui_key == S5_UI_KEY_SHUTTER_HALF || ev->ui_key == S5_UI_KEY_SHUTTER_FULL ||
+            (!is_nav && (ev->b0_trig & (0x00000100u | 0x00000200u)) != 0u)) {
+            lut17_picker_collapse(5u);
+            return S5_KEY_PASS;
+        }
+        if (lut17_is_trigger_key_id(ev->key_id) || lut17_is_trigger_key(ev->ui_key)) {
+            lut17_picker_collapse(6u);
+            return S5_KEY_CONSUME_ALL;
+        }
+        if (ev->touch_ev != 0u)
+            return S5_KEY_CONSUME_ALL;
+        if (lut17_picker_nav(k)) {
+            if (s_api && s_api->fw_commit_ui) s_api->fw_commit_ui();
+            return S5_KEY_CONSUME_ALL;
+        }
+        return S5_KEY_CONSUME_ALL;
+    }
     /* Real DC-S5 hardware sets companion b1 bits (DELETE_LONG 0x1000 / BACK_ALT 0x4000)
      * in the same key packet as b0 0x00000080 (Fn1/Delete). After Slot 0 (picker action)
      * surgically strips b0 0x80 and toggles s_picker_open, Slot 1 (S5_KEY_ID_ANY) sees
@@ -5520,11 +5842,10 @@ static int lut17_on_phys_key(void *ctx, const S5KeyEvent *ev) {
             return S5_KEY_PASS;
     }
     if (ev->ui_key == 0u) {
-        if (s_picker_open) {
-            s_picker_open = 0u;
-            if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
-            if (s_api && s_api->fw_commit_ui)  s_api->fw_commit_ui();
-        }
+        /* 旧逻辑：ui_key=0 一律收起 picker（摇杆斜向 / 触屏 / 未映射位都会误触发）。
+         * 现在只有半按快门能收起：picker 打开时吃掉，其余情况透传。 */
+        if (s_picker_open)
+            return S5_KEY_CONSUME_ALL;
         return S5_KEY_PASS;
     }
     if (lut17_hud_on_key(ctx, ev->ui_key)) {
@@ -5781,6 +6102,24 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
             (void)api->key_set_active(s_key_h, (s_act_h != S5_KEY_INVALID_HANDLE || s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
     }
 
+    /* picker 打开期间的模态钩子：优先级 40 > 动作注册表(12)，方向键先给 picker，
+     * 触屏与其它按键一律吃掉但不收起，只有半按/全按快门（和触发键）能收起。 */
+    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_register) + sizeof(api->key_register)) &&
+        api->key_register && api->key_set_active) {
+        static const S5KeyHookSpec modal_spec = {
+            .plugin_fourcc = FOURCC_LUT17,
+            .key_id        = S5_KEY_ID_ANY,
+            .scope_mask    = S5_KEY_SCOPE_LIVEVIEW,
+            .ev_mask       = S5_KEY_EV_PRESS | S5_KEY_EV_REPEAT,
+            .priority      = 40,
+            .ctx           = 0,
+            .on_key        = lut17_on_modal_key,
+        };
+        s_key_modal_h = api->key_register(&modal_spec);
+        if (s_key_modal_h != S5_KEY_INVALID_HANDLE)
+            (void)api->key_set_active(s_key_modal_h, 1);
+    }
+
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, ui_register_hud) + sizeof(api->ui_register_hud)) &&
         api->ui_register_hud && api->ui_set_hud_visible) {
         S5UiHudSpec hud_spec = {
@@ -5802,6 +6141,8 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
 
     S5_API_LOG(api, "[lut17] initialized (CDU A/B + NEON + 3-Core SMP + PMU Profiler)\n");
     lut17_boot_log("init");
+    lut17_diag_note("hooks", (uint32_t)s_key_h, (uint32_t)s_key_modal_h);
+    lut17_diag_note("handles", (uint32_t)s_act_h, (uint32_t)s_hud_h);
     return 0;
 }
 
@@ -5823,6 +6164,7 @@ static void lut17_boot_hydrate_cb(void *ctx) {
         lut17_sync_photo_state();
         sync_liveview_isp();
         lut17_boot_log("hydrate");
+        lut17_lv_recheck_arm();
         if (!s_unloading && s_api && s_api->ui_invalidate &&
             ((s_api->ui_is_open && s_api->ui_is_open()) || s_picker_open))
             s_api->ui_invalidate();

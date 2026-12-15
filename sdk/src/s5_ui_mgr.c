@@ -2635,8 +2635,21 @@ static void ui_sys_fmt_action_binding(void *ctx, char *buf, uint32_t max_len) {
     ui_strcat_lim(buf, (kd && kd->label) ? kd->label : "已绑定", max_len);
 }
 
-static void ui_sys_on_action_learn(void *ctx) {
+/* 动作行按 SET 后先给"绑定按键 / 解绑"二选一。
+ * 学习模式会把所有物理按键吃掉（s5_key_learn_try_capture 先行拦截），所以"解绑"不能
+ * 做成学习对话框里的按钮——那个对话框只有半按快门能退出，按钮永远按不到。 */
+static void ui_sys_on_action_menu_res(void *ctx, int32_t btn_idx) {
     S5KeyHandle ah = (S5KeyHandle)(intptr_t)ctx;
+    if (btn_idx == 1) {                                   /* 解绑 */
+        if (s5_key_action_set_binding(ah, 0u, 0u) == S5_OK) {
+            g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+            s5_ui_toast("已解绑", 1200u);
+        } else {
+            s5_ui_toast("解绑失败", 1200u);
+        }
+        return;
+    }
+    if (btn_idx != 0) return;                             /* Q/BACK：什么都不做 */
     s_learn_target_act = ah;
     ui_strcpy_lim(s_key_learn_msg,
                   "请按下要绑定的按键\n(支持按住修饰键组合)\n半按快门取消",
@@ -2650,6 +2663,25 @@ static void ui_sys_on_action_learn(void *ctx) {
     dlg.on_result = ui_sys_on_key_learn_dlg_res;
     if (s5_key_learn_start(ui_sys_on_key_learn_captured, 0) == S5_OK)
         (void)s5_ui_show_dialog(&dlg);
+}
+
+static void ui_sys_on_action_learn(void *ctx) {
+    S5KeyHandle ah = (S5KeyHandle)(intptr_t)ctx;
+    char cur[40];
+    ui_sys_fmt_action_binding(ctx, cur, sizeof(cur));
+    ui_strcpy_lim(s_key_learn_msg, "当前: ", sizeof(s_key_learn_msg));
+    ui_strcat_lim(s_key_learn_msg, cur, sizeof(s_key_learn_msg));
+    S5UiDialogSpec dlg;
+    uint8_t *dp = (uint8_t *)&dlg;
+    for (uint32_t i = 0u; i < sizeof(dlg); ++i) dp[i] = 0u;
+    dlg.title       = s5_key_action_get_label(ah);
+    dlg.message     = s_key_learn_msg;
+    dlg.btn_left    = "绑定按键";
+    dlg.btn_right   = "解绑";
+    dlg.default_btn = 0u;
+    dlg.ctx         = (void *)(intptr_t)ah;
+    dlg.on_result   = ui_sys_on_action_menu_res;
+    (void)s5_ui_show_dialog(&dlg);
 }
 
 static void ui_sys_fmt_spy_last(void *ctx, char *buf, uint32_t max_len) {

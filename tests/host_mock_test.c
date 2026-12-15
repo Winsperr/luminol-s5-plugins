@@ -2621,11 +2621,34 @@ static void test_photo_pipeline_sdk(void) {
     lv.mock_hw   = &hw;
 
     g_mock_lv_calls = 0u;
+    hw.plane_set_calls = 0u;
     assert(s5_lv_lut_on_hlg_gate(&lv, 0x0Cu, 1, mock_lv_hlg_fn) == 0);
     assert(s5_lv_lut_on_style_gate(&lv, 0x01u, 1, mock_lv_style_fn) == 1);
     s5_lv_lut_on_apply(&lv, 0u, 0u, 0u, 1, 1, mock_lv_apply_fn);
-    assert(g_mock_lv_calls == 1u && g_mock_lv_last_slot == 1u && g_mock_lv_last_lcd == 1u && g_mock_lv_last_hdmi == 1u);
+    /* 开机第一次取景 apply：先真·关一次平面 3D-LUT（逼硬件重新取 Slot 1），再打开 */
+    assert(hw.plane_set_calls == 1u && g_mock_lv_calls == 1u && g_mock_lv_last_slot == 1u &&
+           g_mock_lv_last_lcd == 1u && g_mock_lv_last_hdmi == 1u);
     assert(hw.slot_ptrs[1] == 0x070EC480u && lv.applied == 1u && lv.boot_sync == 0u);
+
+    /* 表没变：不再关，直接开 */
+    g_mock_lv_calls = 0u;
+    s5_lv_lut_on_apply(&lv, 0u, 0u, 0u, 1, 1, mock_lv_apply_fn);
+    assert(hw.plane_set_calls == 1u && g_mock_lv_calls == 1u && g_mock_lv_last_slot == 1u &&
+           g_mock_lv_last_lcd == 1u && g_mock_lv_last_hdmi == 1u);
+
+    /* 表内容换了（pending_dirty）：必须再真·关一次再开，否则硬件沿用旧表 */
+    g_mock_lv_calls = 0u;
+    lv.pending_dirty = 1u;
+    s5_lv_lut_on_apply(&lv, 0u, 0u, 0u, 1, 1, mock_lv_apply_fn);
+    assert(hw.plane_set_calls == 2u && g_mock_lv_calls == 1u && g_mock_lv_last_slot == 1u &&
+           g_mock_lv_last_lcd == 1u && g_mock_lv_last_hdmi == 1u && lv.pending_dirty == 0u);
+
+    /* sync 路径同理：表换了要真·关再开 */
+    g_mock_lv_calls = 0u;
+    lv.pending_dirty = 1u;
+    s5_lv_lut_sync(&lv, 1);
+    assert(hw.plane_set_calls == 3u && g_mock_lv_calls == 1u && g_mock_lv_last_slot == 1u &&
+           lv.pending_dirty == 0u);
 
     /* Suppression=1 defers disable without sticking force_dirty, then clears cleanly on suppress=0 */
     hw.force_dirty[0] = 0u;
